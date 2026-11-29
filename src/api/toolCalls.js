@@ -1113,7 +1113,12 @@ function _toolUseBlock(toolDefs, constraint) {
         '- Never write [Tool result for ...] yourself and never invent a ' +
         'result: emit the block and stop.\n' +
         '- Never claim the tools are unavailable or that you lack ' +
-        'permission: they are connected and will run.\n\n' +
+        'permission: they are connected and will run.\n' +
+        '- NEVER describe tool actions you plan to take without emitting ' +
+        'them. If you need to read, edit, write, or run something, emit ' +
+        'the tool_call block NOW in this same reply. Saying "I will read ' +
+        'file X" or "Let me check Y" without a tool_call block is WRONG ' +
+        '-- the tools execute for real the moment you emit the block.\n\n' +
         `Available tools:\n${toolsJson}${constraint}`
     );
 }
@@ -1204,8 +1209,10 @@ export function messagesToQwenPrompt(messages, tools = null, tool_choice = null)
             const name = m.name || idToName[tcid] || 'tool';
             parts.push(`[Tool result for ${name} (id=${tcid})]: ${content}`);
         } else {
-            // user (or unknown role)
-            parts.push(content);
+            // user (or unknown role) — prefix with USER: when tools are active so the model
+            // clearly distinguishes user input from system/tool context in long prompts.
+            // Without tools, keep plain text to avoid noise in simple conversations.
+            parts.push(toolBlock ? `USER: ${content}` : content);
         }
     }
 

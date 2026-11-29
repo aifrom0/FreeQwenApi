@@ -21,7 +21,8 @@ import {
 import {
     CAPTCHA_NOTICE, detectCaptchaSignal, isCaptchaResponse, isChatInProgress,
     isProtocolTimeoutError, isNodeStreamTimeout, isVisibleBox, isRetryableNetworkError,
-    shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership
+    shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
+    isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -70,25 +71,27 @@ function notifyCaptcha(signal = 'verification') {
 // DOM even AFTER the slider is solved. A hidden frame must never count as an
 // active captcha, otherwise waitForCaptchaClear() spins until timeout and the
 // client hangs despite the user having solved it.
-async function isVisibleFrame(frame) {
-    if (typeof frame?.frameElement !== 'function') return true;
+async function isVisibleFrame(frame, { requirePositive = false } = {}) {
+    if (typeof frame?.frameElement !== 'function') return !requirePositive;
     const timedOut = Symbol('timeout');
     try {
         const element = await Promise.race([
             frame.frameElement().catch(() => null),
             delay(1200).then(() => timedOut)
         ]);
-        if (element === timedOut) return true; // inconclusive - stay conservative
+        // Inconclusive: normal frames stay conservative (active captcha must
+        // not be missed), but a stale /punish iframe needs positive proof.
+        if (element === timedOut) return !requirePositive;
         if (!element) return false; // detached / already removed
         const box = await Promise.race([
             element.boundingBox().catch(() => null),
             delay(1200).then(() => timedOut)
         ]);
-        if (box === timedOut) return true;
+        if (box === timedOut) return !requirePositive;
         if (!box) return false; // 0x0 / hidden - stale WAF dialog
         return isVisibleBox(box);
     } catch {
-        return true; // cannot inspect it - keep the old, conservative behaviour
+        return !requirePositive; // cannot inspect it - only trust positive proof for /punish
     }
 }
 
@@ -102,13 +105,20 @@ async function readCaptchaSignal(page) {
         frames = typeof page.frames === 'function' ? page.frames() : [];
     } catch { /* page closing */ }
     const visibleFrames = [];
+    const frameUrls = new Map();
     for (const frame of frames) {
         if (frame === page.mainFrame?.()) continue;
-        if (await isVisibleFrame(frame)) visibleFrames.push(frame);
+        const frameUrl = typeof frame.url === 'function' ? (frame.url() || '') : '';
+        // A leftover 0x0 /punish iframe is not an active captcha. Require an
+        // actually visible box for it; other frames keep the conservative path.
+        const requirePositive = isStaleWafPunishFrameUrl(frameUrl);
+        if (await isVisibleFrame(frame, { requirePositive })) {
+            visibleFrames.push(frame);
+            frameUrls.set(frame, frameUrl);
+        }
     }
     for (const frame of visibleFrames) {
-        const frameUrl = typeof frame.url === 'function' ? (frame.url() || '') : '';
-        const fromUrl = detectCaptchaSignal({ url: frameUrl });
+        const fromUrl = detectCaptchaSignal({ url: frameUrls.get(frame) || '' });
         if (fromUrl) return fromUrl;
     }
     const pageUrl = typeof page.url === 'function' ? (page.url() || '') : '';
@@ -164,30 +174,42 @@ async function readCaptchaSignal(page) {
     return null;
 }
 
+// A single flash of a captcha-shaped DOM/URL must not raise a desktop popup.
+const CAPTCHA_STABLE_POLLS = 2;
+
 // Poll the Qwen tab while a request is in flight. A captcha normally kills the
 // browser fetch silently; detecting it here lets us alert the user immediately
 // instead of letting the client hit a 120s protocol timeout.
 function startCaptchaWatcher(page, onDetected) {
     let timer = null;
     let stopped = false;
+    let ticking = false;
+    let debounce = { signal: null, count: 0, stable: false };
     let resolveDetected = null;
     const detected = new Promise(resolve => { resolveDetected = resolve; });
 
     const tick = async () => {
-        if (stopped) return;
-        const signal = await readCaptchaSignal(page);
-        if (stopped || !signal) return;
-        stopped = true;
-        if (timer) clearInterval(timer);
-        notifyCaptcha(signal);
-        if (typeof onDetected === 'function') {
-            try {
-                onDetected(signal);
-            } catch (e) {
-                logWarn(`Captcha client notice failed: ${e.message}`);
+        if (stopped || ticking) return;
+        ticking = true;
+        try {
+            const signal = await readCaptchaSignal(page);
+            if (stopped) return;
+            debounce = advanceCaptchaSignalDebounce(debounce, signal, CAPTCHA_STABLE_POLLS);
+            if (!debounce.stable) return;
+            stopped = true;
+            if (timer) clearInterval(timer);
+            notifyCaptcha(debounce.signal);
+            if (typeof onDetected === 'function') {
+                try {
+                    onDetected(debounce.signal);
+                } catch (e) {
+                    logWarn(`Captcha client notice failed: ${e.message}`);
+                }
             }
+            resolveDetected(debounce.signal);
+        } finally {
+            ticking = false;
         }
-        resolveDetected(signal);
     };
 
     timer = setInterval(() => { tick(); }, CAPTCHA_POLL_INTERVAL_MS);
@@ -196,6 +218,16 @@ function startCaptchaWatcher(page, onDetected) {
         promise: detected,
         stop: () => { stopped = true; if (timer) clearInterval(timer); }
     };
+}
+
+// Preflight must not add a poll delay to every request: only confirm a signal
+// that was actually seen, with one extra poll (no signal -> immediate null).
+async function readStableCaptchaSignal(page) {
+    let state = advanceCaptchaSignalDebounce({}, await readCaptchaSignal(page), CAPTCHA_STABLE_POLLS);
+    if (!state.signal || state.stable) return state.stable ? state.signal : null;
+    await delay(CAPTCHA_POLL_INTERVAL_MS);
+    state = advanceCaptchaSignalDebounce(state, await readCaptchaSignal(page), CAPTCHA_STABLE_POLLS);
+    return state.stable ? state.signal : null;
 }
 
 async function waitForCaptchaClear(page, timeoutMs = CAPTCHA_WAIT_TIMEOUT_MS) {
@@ -1911,8 +1943,9 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
 
         // Detect a captcha BEFORE firing the request. The old checkVerification()
         // blocked on stdin (which hangs under NON_INTERACTIVE) and only looked at
-        // the page title, so slider/WAF captchas were missed entirely.
-        const preflightSignal = await readCaptchaSignal(page);
+        // the page title, so slider/WAF captchas were missed entirely. Confirm the
+        // signal on a second poll so a transient frame cannot stall this request.
+        const preflightSignal = await readStableCaptchaSignal(page);
         if (preflightSignal) {
             notifyCaptcha(preflightSignal);
             const notify = typeof options.onCaptcha === 'function' ? options.onCaptcha : onChunk;

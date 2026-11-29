@@ -160,9 +160,18 @@ check('includes [Reminder:] at end', () => {
     const p = messagesToQwenPrompt([{ role: 'user', content: 'go' }], [READ_TOOL]);
     assert.ok(p.includes('[Reminder:'), 'missing reminder');
 });
+check('includes NEVER describe rule to prevent text-only planning', () => {
+    const p = messagesToQwenPrompt([{ role: 'user', content: 'go' }], [READ_TOOL]);
+    assert.ok(p.includes('NEVER describe tool actions'), 'missing anti-narration rule');
+    assert.ok(p.includes('emit the tool_call block NOW'), 'missing imperative instruction');
+});
 check('user message present in body', () => {
     const p = messagesToQwenPrompt([{ role: 'user', content: 'Read config.json' }], [READ_TOOL]);
     assert.ok(p.includes('Read config.json'), 'user message missing from prompt');
+});
+check('user message prefixed with USER: when tools active', () => {
+    const p = messagesToQwenPrompt([{ role: 'user', content: 'Read config.json' }], [READ_TOOL]);
+    assert.ok(p.includes('USER: Read config.json'), 'USER: prefix missing from user message when tools are active');
 });
 
 console.log('\nmessagesToQwenPrompt – tool_choice variants:');
@@ -228,6 +237,11 @@ check('no Tool Use block when tools array empty', () => {
 check('returns plain user message when no tools', () => {
     const p = messagesToQwenPrompt([{ role: 'user', content: 'Hello' }]);
     assert.equal(p.trim(), 'Hello');
+});
+check('user message NOT prefixed with USER: when no tools', () => {
+    const p = messagesToQwenPrompt([{ role: 'user', content: 'Hello world' }]);
+    assert.ok(!p.includes('USER:'), 'USER: prefix must not appear when no tools are provided');
+    assert.equal(p.trim(), 'Hello world');
 });
 
 console.log('\nmessagesToQwenPrompt – round-trip parse:');
@@ -816,7 +830,7 @@ check('guard: indented unclosed json fence alone is never executed', () => {
     assert.equal(r.calls.length, 0);
 });
 
-const TOTAL = 10 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6; // +8 round-2, +6 round-3 indented-fence cases
+const TOTAL = 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

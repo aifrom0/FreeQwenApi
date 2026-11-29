@@ -15,7 +15,9 @@ import {
     nonStreamErrorBody,
     applyRetryReasoningSuppression,
     resolveChatOwnership,
-    chatIdSurvivesCleanup
+    chatIdSurvivesCleanup,
+    isStaleWafPunishFrameUrl,
+    advanceCaptchaSignalDebounce
 } from '../../src/api/resilience.js';
 import { notificationCommand } from '../../src/utils/notify.js';
 
@@ -77,6 +79,61 @@ check('hidden captcha iframe (0x0) is not an active captcha', () => {
     assert.equal(isVisibleBox(null), false);
     assert.equal(isVisibleBox({ width: 0, height: 0 }), false);
     assert.equal(isVisibleBox({ width: 120, height: 80 }), true);
+});
+
+console.log('Stale WAF /punish iframe filtering:');
+const stalePunishUrl = 'https://chat.qwen.ai//api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc';
+check('stale /punish iframe URL is recognized as stale', () => {
+    assert.equal(isStaleWafPunishFrameUrl(stalePunishUrl), true);
+});
+check('live /report captcha URL is NOT filtered', () => {
+    const reportUrl = 'https://chat.qwen.ai/_____tmd_____/report?x=1';
+    assert.equal(isStaleWafPunishFrameUrl(reportUrl), false);
+    assert.equal(detectCaptchaSignal({ url: reportUrl }), 'slider');
+});
+check('ordinary URLs and empty input are not stale punish frames', () => {
+    assert.equal(isStaleWafPunishFrameUrl('https://chat.qwen.ai/c/abc'), false);
+    assert.equal(isStaleWafPunishFrameUrl(''), false);
+});
+check('generic detector still matches /punish, so the filter is required', () => {
+    assert.equal(detectCaptchaSignal({ url: stalePunishUrl }), 'slider');
+});
+
+console.log('Captcha signal debounce:');
+check('one signal is not stable, two consecutive signals are stable', () => {
+    const first = advanceCaptchaSignalDebounce({}, 'slider', 2);
+    assert.equal(first.signal, 'slider');
+    assert.equal(first.count, 0);
+    assert.equal(first.stable, false);
+    const second = advanceCaptchaSignalDebounce(first, 'slider', 2);
+    assert.equal(second.count, 1);
+    assert.equal(second.stable, true);
+});
+check('null signal clears the streak', () => {
+    let state = advanceCaptchaSignalDebounce({}, 'slider', 2);
+    state = advanceCaptchaSignalDebounce(state, null, 2);
+    assert.equal(state.signal, null);
+    assert.equal(state.count, 0);
+    assert.equal(state.stable, false);
+});
+check('a different signal resets count to 0', () => {
+    const first = advanceCaptchaSignalDebounce({}, 'slider', 2);
+    const changed = advanceCaptchaSignalDebounce(first, 'verification', 2);
+    assert.equal(changed.signal, 'verification');
+    assert.equal(changed.count, 0);
+    assert.equal(changed.stable, false);
+});
+check('required=1 is stable on the first signal', () => {
+    const state = advanceCaptchaSignalDebounce({}, 'slider', 1);
+    assert.equal(state.count, 0);
+    assert.equal(state.stable, true);
+});
+check('interleaved flickers never reach stable', () => {
+    let state = {};
+    for (const signal of ['slider', 'verification', 'slider', null, 'slider']) {
+        state = advanceCaptchaSignalDebounce(state, signal, 2);
+        assert.equal(state.stable, false);
+    }
 });
 
 console.log('Qwen CHAT_IN_PROGRESS recovery:');
@@ -258,7 +315,7 @@ check('G3: isMeta -> chatId survives regardless of mode', () => {
     assert.equal(chatIdSurvivesCleanup(successResult, { deleteFailed: true, isMeta: true }), true);
 });
 
-const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5;
+const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5 + 4 + 5;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

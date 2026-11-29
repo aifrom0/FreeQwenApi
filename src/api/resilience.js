@@ -93,6 +93,37 @@ export function detectCaptchaSignal({ url = '', title = '', text = '', html = ''
     return null;
 }
 
+/**
+ * Qwen keeps a hidden `_____tmd_____/punish` WAF iframe in the DOM even after
+ * the slider has been solved. Its URL still matches detectCaptchaSignal(), so
+ * it must be filtered before it can raise a captcha popup. Only /punish is
+ * treated as stale: a live challenge still uses /report or slider markers.
+ */
+export function isStaleWafPunishFrameUrl(url = '') {
+    const text = String(url || '');
+    if (!text) return false;
+    let pathname = text;
+    try {
+        pathname = new URL(text).pathname;
+    } catch { /* relative/malformed URL: match the raw text */ }
+    return /\/_____tmd_____\/punish(?:\/|[?#]|$)/i.test(pathname);
+}
+
+/**
+ * Require the same signal on consecutive polls before notifying the user or
+ * waiting for a solve; a single DOM/URL flicker must not trigger a popup.
+ * Returns a fresh state {signal, count, stable}; `count` is the number of
+ * repeat polls after the first sighting (0 on first sight, null or a changed
+ * signal), and `stable` means `count + 1 >= required` consecutive sightings.
+ */
+export function advanceCaptchaSignalDebounce(state = {}, signal = null, required = 2) {
+    const need = Math.max(1, Number(required) || 1);
+    if (!signal) return { signal: null, count: 0, stable: false };
+    const sameSignal = signal === (state?.signal ?? null);
+    const count = sameSignal ? (Number(state?.count) || 0) + 1 : 0;
+    return { signal, count, stable: count + 1 >= need };
+}
+
 /** Recognize captcha surfaced as an upstream response instead of a page state. */
 export function isCaptchaResponse(response = {}) {
     if (!response) return false;
