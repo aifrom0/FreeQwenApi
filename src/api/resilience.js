@@ -94,6 +94,24 @@ export function detectCaptchaSignal({ url = '', title = '', text = '', html = ''
 }
 
 /**
+ * Body text on a chat tab contains chat titles like "Baxia Slider Captcha
+ * Solver". detectCaptchaSignal() is deliberately broad for URLs/attributes,
+ * but body text must only count an explicit challenge instruction.
+ */
+export function isCaptchaChallengeBodyText(text = '') {
+    const body = String(text || '');
+    if (!body) return null;
+    if (/\b(?:please|kindly|need to|must)\s+(?:complete|solve|pass|finish)\b[^.\n]{0,60}\b(?:slider|captcha|verification|security check)\b/i.test(body)) return 'slider';
+    if (/\bcomplete\s+the\s+(?:slider|captcha|verification|security check)\b/i.test(body)) return 'slider';
+    if (/\b(?:verify|prove)\s+(?:you are|you're|that you are)\s+human\b/i.test(body)) return 'verification';
+    if (/\b(?:captcha|verification)\s+(?:required|challenge|failed|expired)\b/i.test(body)) return 'verification';
+    if (/\bsecurity check\b|\bunusual traffic\b/i.test(body)) return 'verification';
+    if (/\bslider\s+(?:verification|challenge)\b/i.test(body)) return 'slider';
+    if (/请(?:完成|进行|通过|拖动|滑动)[^。\n]{0,20}(?:验证|滑块|captcha)|向右滑动|按住滑块|拖动滑块|滑块验证/i.test(body)) return 'slider';
+    return null;
+}
+
+/**
  * Qwen keeps a hidden `_____tmd_____/punish` WAF iframe in the DOM even after
  * the slider has been solved. Its URL still matches detectCaptchaSignal(), so
  * it must be filtered before it can raise a captcha popup. Only /punish is

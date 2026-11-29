@@ -17,7 +17,8 @@ import {
     resolveChatOwnership,
     chatIdSurvivesCleanup,
     isStaleWafPunishFrameUrl,
-    advanceCaptchaSignalDebounce
+    advanceCaptchaSignalDebounce,
+    isCaptchaChallengeBodyText
 } from '../../src/api/resilience.js';
 import { notificationCommand } from '../../src/utils/notify.js';
 
@@ -79,6 +80,35 @@ check('hidden captcha iframe (0x0) is not an active captcha', () => {
     assert.equal(isVisibleBox(null), false);
     assert.equal(isVisibleBox({ width: 0, height: 0 }), false);
     assert.equal(isVisibleBox({ width: 120, height: 80 }), true);
+});
+
+console.log('Body-text challenge detection:');
+const chatTitles = [
+    'Baxia Slider Captcha Solver',
+    'Baxia Captcha Solver Debugging',
+    'Captcha Auto-Solve Baxia',
+    'Baxia Captcha Auto-Solver'
+].join('\n');
+check('broad detector matches chat titles (reason the strict helper exists)', () => {
+    assert.equal(detectCaptchaSignal({ text: chatTitles }), 'slider');
+});
+check('chat titles mentioning captcha are not a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText(chatTitles), null);
+});
+check('explicit slider instruction is a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText('Please complete the slider captcha to continue'), 'slider');
+});
+check('human verification instruction is a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText('Verify you are human'), 'verification');
+});
+check('verification required is a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText('Verification required'), 'verification');
+});
+check('security check is a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText('Security check'), 'verification');
+});
+check('Chinese slider instruction is a challenge', () => {
+    assert.equal(isCaptchaChallengeBodyText('请完成安全验证后继续'), 'slider');
 });
 
 console.log('Stale WAF /punish iframe filtering:');
@@ -315,7 +345,7 @@ check('G3: isMeta -> chatId survives regardless of mode', () => {
     assert.equal(chatIdSurvivesCleanup(successResult, { deleteFailed: true, isMeta: true }), true);
 });
 
-const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5 + 4 + 5;
+const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5 + 4 + 5 + 7;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

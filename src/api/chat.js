@@ -23,7 +23,7 @@ import {
     CAPTCHA_NOTICE, detectCaptchaSignal, isCaptchaResponse, isChatInProgress,
     isProtocolTimeoutError, isNodeStreamTimeout, isVisibleBox, isRetryableNetworkError,
     shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
-    isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce
+    isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -132,10 +132,14 @@ async function readCaptchaSignal(page) {
 
     // Markers like `nc_1_nocaptcha` are id/class names, never innerText. Query
     // *visible* elements so preloaded/hidden captcha SDK containers don't fire.
-    let text = '';
+    // Keep attributes and body text separate: attributes use the broad detector,
+    // body text needs explicit challenge instructions (chat titles legitimately
+    // contain words like "Baxia Slider Captcha Solver").
+    let attrsText = '';
+    let bodyText = '';
     try {
-        text = await withTimeout(page.evaluate(() => {
-            const out = [];
+        const dom = await withTimeout(page.evaluate(() => {
+            const attrsOut = [];
             const visible = (el) => {
                 try {
                     const r = el.getBoundingClientRect();
@@ -147,18 +151,19 @@ async function readCaptchaSignal(page) {
                 if (!visible(el)) continue;
                 const attrs = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute('src') || '']
                     .filter(Boolean).join(' ');
-                if (marker.test(attrs)) out.push(attrs.slice(0, 300));
+                if (marker.test(attrs)) attrsOut.push(attrs.slice(0, 300));
             }
             // Body text only counts on a sparse page (a real challenge screen).
-            // A chat tab is full of conversation text that may legitimately
-            // mention captcha / baxia / "security check".
-            const bodyText = (document.body?.innerText || '').trim();
-            if (bodyText.length < 600) out.push(bodyText);
-            return out.join('\n');
-        }), 1500, '');
+            const body = (document.body?.innerText || '').trim();
+            return { attrs: attrsOut.join('\n'), body: body.length < 600 ? body : '' };
+        }), 1500, { attrs: '', body: '' });
+        attrsText = dom?.attrs || '';
+        bodyText = dom?.body || '';
     } catch { /* page may be navigating */ }
-    const fromDom = detectCaptchaSignal({ text: text || '' });
+    const fromDom = detectCaptchaSignal({ text: attrsText });
     if (fromDom) return fromDom;
+    const fromBody = isCaptchaChallengeBodyText(bodyText);
+    if (fromBody) return fromBody;
 
     // Finally inspect *visible* iframe documents (cross-origin is fine via CDP).
     for (const frame of visibleFrames) {
