@@ -1,7 +1,8 @@
-import { getBrowserContext } from '../browser/browser.js';
-import { logInfo, logError } from '../logger/index.js';
-import { getAuthToken, extractAuthToken, pagePool, loadBaxiaHeaders, resolveAuthToken } from './chat.js';
-import { decodeTokenInfo } from './authRecovery.js';
+import { getBrowserContext, ensureBrowserConnection } from '../browser/browser.js';
+import { saveAuthToken } from '../browser/session.js';
+import { logInfo, logError, logWarn } from '../logger/index.js';
+import { getAuthToken, extractAuthToken, pagePool, loadBaxiaHeaders, resolveAuthToken, recoverBrowserToken } from './chat.js';
+import { decodeTokenInfo, isUnauthorizedResult } from './authRecovery.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -340,7 +341,7 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
 
     let resolvedTokenObj = tokenObj;
     if (!resolvedTokenObj && currentParts.length > 0) {
-        const browserContext = validateBrowserContext();
+        const browserContext = await validateBrowserContext();
         resolvedTokenObj = await resolveAuthToken(browserContext);
         if (!resolvedTokenObj?.token) {
             return { files: [], error: 'Failed to get auth token for attachment upload', tokenObj: null };
@@ -395,7 +396,8 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
     return { files, error: null, tokenObj: resolvedTokenObj };
 }
 
-function validateBrowserContext() {
+async function validateBrowserContext() {
+    await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) throw new Error('Browser is not initialized');
     return browserContext;
@@ -417,61 +419,87 @@ async function validateAuthToken(browserContext, tokenObj = null) {
 }
 
 export async function getStsToken(fileInfo, tokenObj = null) {
-    const browserContext = validateBrowserContext();
-    const token = await validateAuthToken(browserContext, tokenObj);
+    const browserContext = await validateBrowserContext();
+    let token = await validateAuthToken(browserContext, tokenObj);
     logInfo(`Requesting STS token for file: ${fileInfo.filename}`);
 
-    let page = null;
-    try {
-        page = await pagePool.getPage(browserContext);
-        // The real UI sends the full Baxia header set (Version/source/Timezone/
-        // bx-*) on every /api/v2 request. Sending only Authorization makes WAF
-        // serve a captcha challenge, which navigates the tab and kills the
-        // evaluate context. Mirror the UI header set exactly.
-        const extraHeaders = loadBaxiaHeaders() || {};
-        const result = await page.evaluate(async (data) => {
-            try {
-                const headers = { ...data.extraHeaders, 'Authorization': `Bearer ${data.token}` };
-                headers['X-Request-Id'] = crypto.randomUUID
-                    ? crypto.randomUUID()
-                    : String(Date.now()) + Math.random().toString(16).slice(2);
-                const response = await fetch(data.apiUrl, {
-                    method: 'POST',
-                    headers,
-                    body: JSON.stringify(data.fileInfo)
-                });
-                if (response.ok) {
-                    const text = await response.text();
-                    try { return { success: true, data: JSON.parse(text) }; }
-                    catch { return { success: false, status: 200, errorBody: text.slice(0, 200) }; }
-                }
-                return { success: false, status: response.status, statusText: response.statusText, errorBody: await response.text() };
-            } catch (error) { return { success: false, error: error.toString() }; }
-        }, { apiUrl: STS_TOKEN_API_URL, token, fileInfo, extraHeaders });
+    // A 401 on STS used to kill the upload even though the Qwen tab can refresh
+    // its short-lived token. Give it exactly one retry with a fresh token.
+    for (let attempt = 0; attempt < 2; attempt++) {
+        let page = null;
+        try {
+            page = await pagePool.getPage(browserContext);
+            // The real UI sends the full Baxia header set (Version/source/Timezone/
+            // bx-*) on every /api/v2 request. Sending only Authorization makes WAF
+            // serve a captcha challenge, which navigates the tab and kills the
+            // evaluate context. Mirror the UI header set exactly.
+            const extraHeaders = loadBaxiaHeaders() || {};
+            const result = await page.evaluate(async (data) => {
+                try {
+                    const headers = { ...data.extraHeaders, 'Authorization': `Bearer ${data.token}` };
+                    headers['X-Request-Id'] = crypto.randomUUID
+                        ? crypto.randomUUID()
+                        : String(Date.now()) + Math.random().toString(16).slice(2);
+                    const response = await fetch(data.apiUrl, {
+                        method: 'POST',
+                        headers,
+                        body: JSON.stringify(data.fileInfo)
+                    });
+                    if (response.ok) {
+                        const text = await response.text();
+                        try { return { success: true, data: JSON.parse(text) }; }
+                        catch { return { success: false, status: 200, errorBody: text.slice(0, 200) }; }
+                    }
+                    return { success: false, status: response.status, statusText: response.statusText, errorBody: await response.text() };
+                } catch (error) { return { success: false, error: error.toString() }; }
+            }, { apiUrl: STS_TOKEN_API_URL, token, fileInfo, extraHeaders });
 
-        if (result.success) {
-            const body = result.data || {};
-            if (body.success === false) {
+            const body = result.success ? (result.data || {}) : null;
+            if (result.success && body.success !== false) {
+                // The API wraps credentials in { success, request_id, data: {...} }.
+                // uploadFile() expects the inner data object.
+                const payload = body.data || body;
+                logInfo(`STS token successfully obtained for file: ${fileInfo.filename}`);
+                return payload;
+            }
+
+            const unauthorized = isUnauthorizedResult({
+                status: result.status,
+                errorBody: result.errorBody,
+                error: result.error,
+                data: body?.data
+            });
+            if (attempt === 0 && unauthorized) {
+                const refreshed = await recoverBrowserToken(browserContext, token);
+                if (refreshed && refreshed !== token) {
+                    logWarn('STS token rejected with 401; retrying once with refreshed token');
+                    token = refreshed;
+                    // The caller's tokenObj is the same object sendMessage() uses via
+                    // options.tokenObj — propagate the refresh or the next attachment
+                    // (and the chat request itself) will 401 again. Intentional mutation.
+                    if (tokenObj) tokenObj.token = refreshed;
+                    saveAuthToken(refreshed); // persist like every other refresh path
+                    continue;
+                }
+            }
+
+            if (body?.success === false) {
                 throw new Error(`STS token rejected: ${body.data?.code || body.data?.details || 'unknown error'}`);
             }
-            // The API wraps credentials in { success, request_id, data: {...} }.
-            // uploadFile() expects the inner data object.
-            const payload = body.data || body;
-            logInfo(`STS token successfully obtained for file: ${fileInfo.filename}`);
-            return payload;
+            logError(`Error getting STS token: status=${result.status}, error=${result.errorBody || result.error}`);
+            throw new Error(`Error getting STS token: ${result.statusText || result.error}`);
+        } catch (error) {
+            logError(`Error getting STS token: ${error.message}`, error);
+            throw error;
+        } finally {
+            if (page) { try { pagePool.releasePage(page); } catch (e) { logError('Error returning page to pool', e); } }
         }
-        logError(`Error getting STS token: status=${result.status}, error=${result.errorBody || result.error}`);
-        throw new Error(`Error getting STS token: ${result.statusText || result.error}`);
-    } catch (error) {
-        logError(`Error getting STS token: ${error.message}`, error);
-        throw error;
-    } finally {
-        if (page) { try { pagePool.releasePage(page); } catch (e) { logError('Error returning page to pool', e); } }
     }
+    throw new Error('Error getting STS token: authentication refresh failed');
 }
 
 export async function uploadFile(filePath, stsData) {
-    const browserContext = validateBrowserContext();
+    const browserContext = await validateBrowserContext();
     logInfo(`Starting file upload: ${filePath}`);
 
     if (!stsData?.file_path || !stsData?.access_key_id || !stsData?.access_key_secret ||

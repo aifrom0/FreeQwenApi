@@ -1,4 +1,31 @@
 import { DEFAULT_MODEL } from '../config.js';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const MODELS_FILE = fileURLToPath(new URL('../AvailableModels.txt', import.meta.url));
+let syncedModelsCache = null;
+let syncedModelsMtimeMs = null;
+
+// The synced file is the single source of truth. Read it lazily (with mtime
+// cache) so a plain two-argument resolveRequestedModel() call cannot silently
+// accept a canonical model that is not actually available.
+function readSyncedModels() {
+    try {
+        if (!fs.existsSync(MODELS_FILE)) return null;
+        const mtimeMs = fs.statSync(MODELS_FILE).mtimeMs;
+        if (syncedModelsCache && mtimeMs === syncedModelsMtimeMs) return syncedModelsCache;
+        const models = fs.readFileSync(MODELS_FILE, 'utf8')
+            .split(/\r?\n/)
+            .map(l => l.trim())
+            .filter(l => l && !l.startsWith('#'));
+        if (!models.length) return null;
+        syncedModelsCache = models;
+        syncedModelsMtimeMs = mtimeMs;
+        return models;
+    } catch {
+        return null;
+    }
+}
 
 const CANONICAL_MODELS = Object.freeze([
     "qwen4-max",
@@ -253,20 +280,41 @@ export const MODEL_MAPPING = buildModelMapping();
  * error instead of silently sending a different model upstream.
  * @param {string} requestedModel - Requested model
  * @param {string} [defaultModel=DEFAULT_MODEL] - Default model when request omits model
- * @returns {{model:string|null, reason:string, requested:string|null}}
+ * @param {string[]|null} [availableModels=null] - Synced list; aliases must resolve inside it. Null reads AvailableModels.txt.
+ *   IMPORTANT: an explicit EMPTY ARRAY is a deliberate opt-out of that file — it
+ *   selects the static canonical table (MODEL_MAPPING) for a different model space
+ *   (e.g. t2i/t2v media models such as qwen3-vl-plus, which the chat list omits).
+ *   Known models still resolve; unknown models are still rejected (no silent fallback).
+ * @returns {{model:string|null, reason:string, requested:string|null, mapped?:string}}
  */
-export function resolveRequestedModel(requestedModel, defaultModel = DEFAULT_MODEL) {
+export function resolveRequestedModel(requestedModel, defaultModel = DEFAULT_MODEL, availableModels = null) {
+    // When the caller supplies the synced model list it is the authority: an
+    // alias is accepted only if its canonical target is actually available.
+    // Without a list, keep the historical static-table behavior.
+    const effectiveList = Array.isArray(availableModels) ? availableModels : readSyncedModels();
+    const hasList = Boolean(effectiveList && effectiveList.length > 0);
+    const available = hasList ? new Set(effectiveList) : null;
+
     if (!requestedModel) {
+        if (hasList && !available.has(defaultModel)) {
+            return { model: null, reason: 'unsupported-default', requested: null };
+        }
         return { model: defaultModel, reason: 'default', requested: null };
+    }
+
+    if (hasList && available.has(requestedModel)) {
+        return { model: requestedModel, reason: 'exact', requested: requestedModel };
     }
 
     if (MODEL_MAPPING[requestedModel]) {
         const mapped = MODEL_MAPPING[requestedModel];
+        if (hasList && !available.has(mapped)) {
+            return { model: null, reason: 'alias-not-available', requested: requestedModel, mapped };
+        }
         return { model: mapped, reason: mapped === requestedModel ? 'exact' : 'alias', requested: requestedModel };
     }
 
-    const availableModels = Object.values(MODEL_MAPPING);
-    if (availableModels.includes(requestedModel)) {
+    if (!hasList && Object.values(MODEL_MAPPING).includes(requestedModel)) {
         return { model: requestedModel, reason: 'canonical', requested: requestedModel };
     }
 

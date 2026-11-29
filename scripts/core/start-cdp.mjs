@@ -6,6 +6,8 @@
 // Chrome uses a dedicated profile so the Qwen login persists across restarts.
 // First run: log in to Qwen in the window that opens, then send requests.
 
+// Load .env before reading CHROME_PATH / port settings.
+import '../../src/env.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +22,13 @@ const CHROME_PATHS = [
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
     path.join(os.homedir(), 'AppData', 'Local', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    path.join(os.homedir(), 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'),
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/opt/google/chrome/chrome',
 ].filter(Boolean);
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -40,7 +49,7 @@ async function ensureChrome() {
     }
 
     const chrome = CHROME_PATHS.find(p => fs.existsSync(p));
-    if (!chrome) throw new Error('Chrome not found. Set CHROME_PATH to chrome.exe.');
+    if (!chrome) throw new Error('Chrome not found. Set CHROME_PATH to your Chrome/Chromium binary.');
 
     fs.mkdirSync(PROFILE_DIR, { recursive: true });
     console.log(`[start:cdp] Starting Chrome with profile: ${PROFILE_DIR}`);

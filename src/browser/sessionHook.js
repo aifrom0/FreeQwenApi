@@ -90,9 +90,14 @@ export function qwenSessionSyncHook(endpoint) {
 export async function installSessionHook(browser, endpoint) {
     const inject = async (page) => {
         try {
-            if (!page || !page.url().includes('chat.qwen.ai')) return;
+            if (!page) return;
+            // `targetcreated` fires while the tab is still about:blank. Register
+            // unconditionally so the observer runs once it navigates to Qwen;
+            // only the immediate injection depends on the CURRENT url.
             await page.evaluateOnNewDocument(qwenSessionSyncHook, endpoint);
-            await page.evaluate(qwenSessionSyncHook, endpoint);
+            if (String(page.url?.() || '').includes('chat.qwen.ai')) {
+                await page.evaluate(qwenSessionSyncHook, endpoint);
+            }
         } catch (error) {
             logWarn(`Session hook injection failed: ${error.message}`);
         }

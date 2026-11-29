@@ -677,7 +677,146 @@ check('R10: a broken ```json call still stops the next fence for any key order o
     }
 });
 
-const TOTAL = 10 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4; // +5 R9 tests (incl. workdir), +4 R10
+// --- finding #1: example / nested fences must never be executed ---
+console.log('\nfinding #1 – example & nested fences:');
+const f1Allowed = new Set(['shell', 'read']);
+check('finding #1 A: json fence after warning prose stays text (0 calls, no nudge)', () => {
+    const text = 'Do NOT run this command, it is only an example:\n```json\n{"name":"shell","arguments":{"command":"rm -rf build"}}\n```';
+    const r = parseToolCalls(text, f1Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.dropped.length, 0);
+    assert.ok(r.text.includes('Do NOT run this command'));
+    assert.ok(r.text.includes('rm -rf build'));
+});
+
+check('finding #1 B: json fence followed by warning prose stays text (0 calls, no nudge)', () => {
+    const text = '```json\n{"name":"shell","arguments":{"command":"rm -rf build"}}\n```\nThis is just an example, do not execute it.';
+    const r = parseToolCalls(text, f1Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.dropped.length, 0);
+    assert.ok(r.text.includes('do not execute it'));
+    assert.ok(r.text.includes('rm -rf build'));
+});
+
+check('finding #1 C: tool_call fence nested in ````markdown stays text (0 calls)', () => {
+    const text = 'Here is the format:\n````markdown\n```tool_call\n{"name":"shell","arguments":{"command":"rm -rf build"}}\n```\n````';
+    const r = parseToolCalls(text, f1Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.ok(r.text.includes('```tool_call'));
+    assert.ok(r.text.includes('````markdown'));
+});
+
+check('finding #1 D: json fence nested in ````markdown stays text (0 calls)', () => {
+    const text = '````markdown\n```json\n{"name":"shell","arguments":{"command":"rm -rf build"}}\n```\n````';
+    const r = parseToolCalls(text, f1Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.ok(r.text.includes('```json'));
+});
+
+check('finding #1 E: standalone ```json tool call still executes', () => {
+    const text = '```json\n{"name":"read","arguments":{"path":"index.js"}}\n```';
+    const r = parseToolCalls(text, f1Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].function.name, 'read');
+});
+
+console.log('\nRound-2 fence close-line & recovery regressions (F1/F2/F3):');
+const r2Allowed = ['shell', 'read'];
+const r2ReadCall = '{"name":"read","arguments":{"path":"index.js"}}';
+
+check('F1: ```json close line with same-line prose stays text (0 calls, 0 dropped)', () => {
+    const text = '```json\n{"name":"shell","arguments":{"command":"rm -rf build"}}\n``` do not run this';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.dropped.length, 0);
+    assert.equal(r.text, text, 'whole message must be preserved intact');
+});
+
+check('F2: ```tool_call close line with same-line prose is a soft-nudge drop', () => {
+    const text = '```tool_call\n' + r2ReadCall + '\n``` (example only)';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 0);
+    assert.ok(r.dropped.some(d => d.includes('mid-sentence')), 'must reuse the unclosed-fence mid-sentence drop');
+    assert.equal(shouldRetryToolCall({ merged: [], dropped: r.dropped, toolChoice: 'auto' }), 'soft');
+});
+
+check('F3: unclosed non-tool fence does not swallow a following real tool call', () => {
+    const text = 'Config looks like:\n```yaml\nfoo: bar\n\n```tool_call\n' + r2ReadCall + '\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].function.name, 'read');
+    assert.equal(JSON.parse(r.calls[0].function.arguments).path, 'index.js');
+    assert.ok(!r.text.includes('```tool_call'), 'executed tool fence must not leak into text');
+});
+
+check('guard: whole-message ```json fence still executes', () => {
+    const r = parseToolCalls('```json\n' + r2ReadCall + '\n```', r2Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].function.name, 'read');
+});
+
+check('guard: two whole-message ```json fences still execute both', () => {
+    const text = '```json\n' + r2ReadCall + '\n```\n```json\n{"name":"read","arguments":{"path":"package.json"}}\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 2);
+});
+
+check('guard: closed ````markdown wrapper still shields ```tool_call example', () => {
+    const text = 'Format:\n````markdown\n```tool_call\n' + r2ReadCall + '\n```\n````';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 0);
+});
+
+check('guard: closed ````markdown wrapper still shields ```json example', () => {
+    const text = 'Format:\n````markdown\n```json\n' + r2ReadCall + '\n```\n````';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 0);
+});
+
+check('guard: unclosed ```tool_call with only JSON still executes', () => {
+    const r = parseToolCalls('```tool_call\n' + r2ReadCall, r2Allowed);
+    assert.equal(r.calls.length, 1);
+});
+
+console.log('\nRound-3 indented-fence regressions (G4 / Z1–Z5):');
+check('Z1: indented unclosed json fence does not swallow a real tool call', () => {
+    const text = '  ```json\nsome config\n```tool_call\n' + r2ReadCall + '\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.calls[0].function.name, 'read');
+});
+
+check('Z5: indented unclosed json fence with tool-shaped JSON still yields the call', () => {
+    const text = '  ```json\nexample:\n```tool_call\n' + r2ReadCall + '\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(JSON.parse(r.calls[0].function.arguments).path, 'index.js');
+});
+
+check('Z3 guard: indented unclosed yaml fence + tool call still executes', () => {
+    const text = '  ```yaml\nfoo: bar\n```tool_call\n' + r2ReadCall + '\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 1);
+});
+
+check('Z4 guard: indented CLOSED json example followed by a real tool call', () => {
+    const text = '  ```json\n{"name":"read","arguments":{"path":"x"}}\n  ```\nNow run:\n```tool_call\n' + r2ReadCall + '\n```';
+    const r = parseToolCalls(text, r2Allowed);
+    assert.equal(r.calls.length, 1);
+    assert.equal(JSON.parse(r.calls[0].function.arguments).path, 'index.js');
+});
+
+check('guard: indented whole-message json fence still executes', () => {
+    const r = parseToolCalls('  ```json\n' + r2ReadCall + '\n  ```', r2Allowed);
+    assert.equal(r.calls.length, 1);
+});
+
+check('guard: indented unclosed json fence alone is never executed', () => {
+    const r = parseToolCalls('  ```json\n' + r2ReadCall, r2Allowed);
+    assert.equal(r.calls.length, 0);
+});
+
+const TOTAL = 10 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6; // +8 round-2, +6 round-3 indented-fence cases
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

@@ -13,7 +13,9 @@ import {
     isVisibleBox,
     errorTypeForResult,
     nonStreamErrorBody,
-    applyRetryReasoningSuppression
+    applyRetryReasoningSuppression,
+    resolveChatOwnership,
+    chatIdSurvivesCleanup
 } from '../../src/api/resilience.js';
 import { notificationCommand } from '../../src/utils/notify.js';
 
@@ -217,7 +219,46 @@ check('errorTypeForResult maps 429 and quotaLimited to rate_limit_error', () => 
     assert.equal(errorTypeForResult({ error: 'Boom' }), 'server_error');
 });
 
-const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3;
+console.log('\nChat ownership across same-chat retries (G2):');
+check('resolveChatOwnership: no chatId, no prior flag -> proxy owns', () => {
+    assert.equal(resolveChatOwnership(null, undefined), true);
+});
+check('resolveChatOwnership: no chatId, prior false -> proxy owns (fresh-chat retry)', () => {
+    assert.equal(resolveChatOwnership(null, false), true);
+});
+check('resolveChatOwnership: no chatId, prior true -> proxy owns', () => {
+    assert.equal(resolveChatOwnership(null, true), true);
+});
+check('resolveChatOwnership: client chatId, no prior flag -> not owned', () => {
+    assert.equal(resolveChatOwnership('chat_client', undefined), false);
+});
+check('resolveChatOwnership: same-chat retry keeps prior true', () => {
+    assert.equal(resolveChatOwnership('chat_proxy', true), true);
+});
+check('resolveChatOwnership: same-chat retry keeps prior false', () => {
+    assert.equal(resolveChatOwnership('chat_client', false), false);
+});
+
+console.log('\nChat-id stripping mirrors cleanup (G3):');
+const successResult = { chatId: 'chat_x', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' } }] };
+const failedResult = { chatId: 'chat_x', error: 'boom', choices: [] };
+check('G3: mode failed + success -> chatId survives', () => {
+    assert.equal(chatIdSurvivesCleanup(successResult, { deleteFailed: true }), true);
+});
+check('G3: mode failed + error -> chatId stripped', () => {
+    assert.equal(chatIdSurvivesCleanup(failedResult, { deleteFailed: true }), false);
+});
+check('G3: mode all + success -> chatId stripped', () => {
+    assert.equal(chatIdSurvivesCleanup(successResult, { autoDeleteAll: true }), false);
+});
+check('G3: keepChat -> chatId survives regardless of mode', () => {
+    assert.equal(chatIdSurvivesCleanup(successResult, { autoDeleteAll: true, keepChat: true }), true);
+});
+check('G3: isMeta -> chatId survives regardless of mode', () => {
+    assert.equal(chatIdSurvivesCleanup(successResult, { deleteFailed: true, isMeta: true }), true);
+});
+
+const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

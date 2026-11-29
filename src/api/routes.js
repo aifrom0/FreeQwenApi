@@ -1,6 +1,6 @@
 import express from 'express';
-import { sendMessage, getAllModels, getApiKeys, createChatV2, pollQwenTaskStatus, extractMediaUrl, pagePool, extractAuthToken, deleteChatV2, getAuthToken } from './chat.js';
-import { getAuthenticationStatus, getBrowserContext } from '../browser/browser.js';
+import { sendMessage, getAllModels, getApiKeys, createChatV2, pollQwenTaskStatus, extractMediaUrl, pagePool, extractAuthToken, deleteChatV2, getAuthToken, getAvailableModelsFromFile } from './chat.js';
+import { getAuthenticationStatus, getBrowserContext, ensureBrowserConnection } from '../browser/browser.js';
 import { checkAuthentication } from '../browser/auth.js';
 import { logInfo, logError, logDebug, logWarn } from '../logger/index.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -18,7 +18,7 @@ import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
 import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
-import { errorResponseStatus, errorTypeForResult, nonStreamErrorBody } from './resilience.js';
+import { errorResponseStatus, errorTypeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
 // Control messages (captcha status, upstream errors) must never go into
 // `delta.content`: OpenAI clients concatenate that field into the assistant's
@@ -292,6 +292,27 @@ function cleanupEphemeralChat(result, requestContext = {}) {
         .catch((error) => {
             logWarn(`[chat-cleanup] delete failed ${JSON.stringify({ qwenChatId, model: model || null, error: error?.message || String(error) })}`);
         });
+}
+
+// Never hand a chatId/parentId to the client when that chat is about to be
+// deleted by the cleanup policy: the id is already stale on arrival.
+function chatIdSurvivesCleanup(result, { keepChat = false, isMeta = false } = {}) {
+    return survivesCleanup(result, {
+        autoDeleteAll: AUTO_DELETE_CHATS,
+        deleteFailed: DELETE_FAILED_CHATS,
+        keepChat,
+        isMeta
+    });
+}
+
+function withoutDoomedChatIds(response, result, context) {
+    if (chatIdSurvivesCleanup(result, context)) return response;
+    const safe = { ...response };
+    delete safe.chatId;
+    delete safe.parentId;
+    delete safe.x_qwen_chat_id;
+    delete safe.x_qwen_parent_id;
+    return safe;
 }
 
 function getSessionKey(req) {
@@ -979,6 +1000,15 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 return res.status(400).json({ error: 'Message not specified' });
             }
 
+            // A fresh-chat retry must resend the whole client-side transcript:
+            // the new Qwen chat has no memory of previous turns.
+            const freshChatMessage = Array.isArray(allMessages) && allMessages.length > 1
+                ? buildStatelessTranscript(allMessages)
+                : messageContent;
+            // No chatId means a brand-new Qwen chat with no server-side memory.
+            // Fold the whole client transcript into the first message.
+            if (!chatId && freshChatMessage !== messageContent) messageContent = freshChatMessage;
+
             logInfo(`Received request: ${typeof messageContent === 'string' ? messageContent.substring(0, 50) + (messageContent.length > 50 ? '...' : '') : 'Composite message'}`);
             if (systemMessage) {
                 logInfo(`System message: ${systemMessage.substring(0, 50)}${systemMessage.length > 50 ? '...' : ''}`);
@@ -992,7 +1022,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 logInfo(`History contains ${allMessages.length} messages`);
             }
 
-            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL);
+            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason, endpoint: '/api/chat' })}`);
                 return res.status(400).json({ error: { message: `Model "${model}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -1071,8 +1101,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         0,
                         streamingCallback,
                         {
+                            signal: clientAbortSignal(res),
                             ...reasoningOptions,
                             onReasoning: reasoningCallback,
+                            freshChatMessage,
                             // Captcha notice must reach the client immediately,
                             // but as an out-of-band chunk — never as delta.content,
                             // which clients would glue onto the model's answer.
@@ -1147,7 +1179,11 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             }
 
-            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : chatId, isMeta ? null : parentId, null, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true);
+            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : chatId, isMeta ? null : parentId, null, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true, 0, null, {
+                ...reasoningOptionsFromEffort(req.body?.reasoning_effort),
+                freshChatMessage,
+                signal: clientAbortSignal(res)
+            });
 
             if (result.choices && result.choices[0] && result.choices[0].message) {
                 const responseLength = result.choices[0].message.content ? result.choices[0].message.content.length : 0;
@@ -1288,6 +1324,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
         try {
             logInfo('Auth status request');
             const session = getSessionSyncStatus();
+            await ensureBrowserConnection();
             const browserContext = getBrowserContext();
             if (!browserContext) {
                 logError('Browser is not initialized');
@@ -1311,7 +1348,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
     router.post('/chats', async (req, res) => {
         try {
             const { name, model } = req.body;
-            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL);
+            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason, endpoint: '/api/chats' })}`);
                 return res.status(400).json({ error: { message: `Model "${model}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -1472,6 +1509,11 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             }
 
+            // Fresh-chat retries (captcha / CHAT_IN_PROGRESS / stream timeout) start a
+            // new Qwen chat with no memory, so resend a self-contained transcript.
+            // Tool routes already folded it into messageContent via messagesToQwenPrompt.
+            const freshChatMessage = hasTools ? messageContent : buildStatelessTranscript(messages);
+
             // qwenTools: only used for native-call collection when NOT using prompt-based tools
             // When hasTools, tools are encoded in the prompt; Qwen Web cannot parse payload.tools
             const qwenTools = null;
@@ -1489,7 +1531,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 logDebug('OpenWebUI meta-request: using separate chat (no history link)');
             }
 
-            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL);
+            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason, endpoint: '/api/chat/completions' })}`);
                 return res.status(400).json({ error: { message: `Model "${model}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -1590,6 +1632,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                             ...reasoningOptions,
                             tokenObj: attachmentTokenObj,
                             onReasoning: reasoningCallback,
+                            freshChatMessage,
                             // Tool routes need the whole answer for tool-call
                             // parsing: stream it through Node with an internal
                             // sink instead of one long page.evaluate.
@@ -1707,7 +1750,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             } else {
                 const qwenChatId = resolveQwenChatId(effectiveChatId);
                 const signal = clientAbortSignal(res);
-                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, signal, keepChat });
+                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, signal, keepChat });
 
                 // Cleanup chat by configured policy (default all).
                 cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat });
@@ -1729,7 +1772,11 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 if (toolCalls.length > 0) {
                     if (dropped.length > 0) logWarn(`Tool call parse dropped: ${dropped.join('; ')}`);
                     const reasoning = result?.choices?.[0]?.message?.reasoning_content || '';
-                    return res.json(buildOpenAIToolResponse(result, mappedModel, toolCalls, toolCleanText, reasoning, usageContext));
+                    return res.json(withoutDoomedChatIds(
+                        buildOpenAIToolResponse(result, mappedModel, toolCalls, toolCleanText, reasoning, usageContext),
+                        result,
+                        { keepChat, isMeta }
+                    ));
                 }
                 if (dropped.length > 0) {
                     logWarn(`Tool calls dropped with no usable calls: ${dropped.join('; ')}`);
@@ -1782,7 +1829,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     }
                 }
 
-                res.json(openaiResponse);
+                res.json(withoutDoomedChatIds(openaiResponse, result, { keepChat, isMeta }));
             }
         } catch (error) {
             logError('Error processing request', error);
@@ -1938,7 +1985,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 logDebug('OpenWebUI meta-request: using separate chat (no history link)');
             }
 
-            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL);
+            const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason, endpoint: '/api/v1/chat/completions' })}`);
                 return res.status(400).json({ error: { message: `Model "${model}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -2448,7 +2495,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }));
             }
 
-            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL);
+            // Media models are a separate space from the chat list (which has no
+            // vl entry). [] selects the static canonical table; unknown models
+            // still get a clean 400 instead of a silent fallback.
+            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, []);
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model || CHAT_MEDIA_MODEL, reason: resolvedModel.reason, endpoint: req.path })}`);
                 return res.status(400).json({ error: { message: `Model "${model || CHAT_MEDIA_MODEL}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -2505,7 +2555,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 return res.status(400).json({ error: 'Parameter "prompt" is required' });
             }
 
-            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL);
+            // Media models are a separate space from the chat list (which has no
+            // vl entry). [] selects the static canonical table; unknown models
+            // still get a clean 400 instead of a silent fallback.
+            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, []);
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model || CHAT_MEDIA_MODEL, reason: resolvedModel.reason, endpoint: req.path })}`);
                 return res.status(400).json({ error: { message: `Model "${model || CHAT_MEDIA_MODEL}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });

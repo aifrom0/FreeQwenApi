@@ -20,10 +20,11 @@ import {
 } from './authRecovery.js';
 import {
     CAPTCHA_NOTICE, detectCaptchaSignal, isCaptchaResponse, isChatInProgress,
-    isProtocolTimeoutError, isNodeStreamTimeout, isVisibleBox, shouldRetryNetworkError,
-    applyRetryReasoningSuppression
+    isProtocolTimeoutError, isNodeStreamTimeout, isVisibleBox, isRetryableNetworkError,
+    shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
+import { resolveRequestedModel } from './modelMapping.js';
 import crypto from 'crypto';
 import {
     CHAT_API_URL, CREATE_CHAT_URL, CHAT_PAGE_URL, TASK_STATUS_URL,
@@ -42,6 +43,7 @@ const AUTH_KEYS_FILE = path.join(__dirname, '..', 'Authorization.txt');
 let authToken = null;
 let availableModels = null;
 let authKeys = null;
+let authKeysMtimeMs = null;
 
 
 
@@ -475,17 +477,26 @@ export async function extractAuthToken(context, forceRefresh = false) {
 
 // --- Models & keys from files ----------------------------------------------
 
+let availableModelsMtimeMs = null;
+
 export function getAvailableModelsFromFile() {
     try {
         if (!fs.existsSync(MODELS_FILE)) {
             logError(`Models file not found: ${MODELS_FILE}`);
             return [DEFAULT_MODEL];
         }
+        // `npm run models:sync` rewrites the file at runtime; refresh the cache
+        // whenever its mtime changes instead of serving a stale model list.
+        const mtimeMs = fs.statSync(MODELS_FILE).mtimeMs;
+        if (availableModels && mtimeMs === availableModelsMtimeMs) return availableModels;
+
         const models = fs.readFileSync(MODELS_FILE, 'utf8')
             .split('\n')
             .map(l => l.trim())
             .filter(l => l && !l.startsWith('#'));
 
+        availableModels = models;
+        availableModelsMtimeMs = mtimeMs;
         logInfo('===== AVAILABLE MODELS =====');
         models.forEach(m => logInfo(`- ${m}`));
         logInfo('============================');
@@ -535,14 +546,15 @@ function getAuthKeysFromFile() {
 }
 
 export function isValidModel(modelName) {
-    if (!availableModels) availableModels = getAvailableModelsFromFile();
-    return availableModels.includes(modelName);
+    // Always go through the mtime-cached reader: /models and /health must not
+    // serve a stale list after `npm run models:sync` at runtime.
+    return getAvailableModelsFromFile().includes(modelName);
 }
 
 export function getAllModels() {
-    if (!availableModels) availableModels = getAvailableModelsFromFile();
+    const models = getAvailableModelsFromFile();
     return {
-        models: availableModels.map(model => ({
+        models: models.map(model => ({
             id: model,
             name: model,
             description: `Model ${model}`
@@ -551,8 +563,24 @@ export function getAllModels() {
 }
 
 export function getApiKeys() {
-    if (!authKeys) authKeys = getAuthKeysFromFile();
-    return authKeys;
+    try {
+        // Authorization.txt can be edited while the proxy runs. Mirror the
+        // model-list mtime cache so edits take effect without a restart — an
+        // empty [] must not be cached forever (F4).
+        if (!fs.existsSync(AUTH_KEYS_FILE)) {
+            authKeys = getAuthKeysFromFile(); // creates the template, returns []
+            authKeysMtimeMs = null;
+            return authKeys;
+        }
+        const mtimeMs = fs.statSync(AUTH_KEYS_FILE).mtimeMs;
+        if (authKeys && mtimeMs === authKeysMtimeMs) return authKeys;
+        authKeys = getAuthKeysFromFile();
+        authKeysMtimeMs = mtimeMs;
+        return authKeys;
+    } catch (error) {
+        logError('Error checking auth keys file', error);
+        return authKeys || [];
+    }
 }
 
 // --- sendMessage helper functions ------------------------------------------
@@ -645,10 +673,26 @@ async function forceFreshTokenByReload(browserContext, excludeToken = null, time
     const browser = (base && typeof base.browser === 'function') ? base.browser() : null;
     if (!browser || typeof browser.pages !== 'function') return null;
 
-    const target = pickProxyOwnedQwenPage(await browser.pages(), base, pagePool.pages);
+    let target = pickProxyOwnedQwenPage(await browser.pages(), base, pagePool.pages);
+    let fallbackPage = null;
     if (!target) {
-        logWarn('No proxy-owned Qwen tab available for token refresh');
-        return null;
+        // No proxy-owned tab exists (e.g. the pool was cleared). Open a
+        // dedicated one instead of reloading the human's tab (finding #6).
+        logWarn('No proxy-owned Qwen tab available for token refresh; opening a dedicated tab');
+        try {
+            fallbackPage = await getPage(base);
+            await fallbackPage.goto(CHAT_PAGE_URL, { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
+            pagePool.pages.push(fallbackPage);
+            target = fallbackPage;
+        } catch (e) {
+            logWarn(`Could not open Qwen tab for token refresh: ${String(e.message).slice(0, 100)}`);
+            if (fallbackPage) {
+                const idx = pagePool.pages.indexOf(fallbackPage);
+                if (idx !== -1) pagePool.pages.splice(idx, 1);
+                await fallbackPage.close().catch(() => {});
+            }
+            return null;
+        }
     }
     try {
         await target.evaluate(() => {
@@ -658,13 +702,24 @@ async function forceFreshTokenByReload(browserContext, excludeToken = null, time
         logInfo('Reloaded proxy-owned Qwen tab to refresh token after 401');
     } catch (e) {
         logWarn(`Could not reload Qwen tab for token refresh: ${String(e.message).slice(0, 100)}`);
+        if (fallbackPage) {
+            const idx = pagePool.pages.indexOf(fallbackPage);
+            if (idx !== -1) pagePool.pages.splice(idx, 1);
+            await fallbackPage.close().catch(() => {});
+        }
         return null;
     }
-    return pollForFreshToken(browserContext, timeoutMs, excludeToken, true);
+    const token = await pollForFreshToken(browserContext, timeoutMs, excludeToken, true);
+    if (!token && fallbackPage) {
+        const idx = pagePool.pages.indexOf(fallbackPage);
+        if (idx !== -1) pagePool.pages.splice(idx, 1);
+        await fallbackPage.close().catch(() => {});
+    }
+    return token;
 }
 
 // Shared 401 recovery: give natural rotation a short chance, then force it.
-async function recoverBrowserToken(browserContext, failedToken) {
+export async function recoverBrowserToken(browserContext, failedToken) {
     const natural = await pollForFreshToken(browserContext, 3_000, failedToken);
     if (natural) return natural;
     return forceFreshTokenByReload(browserContext, failedToken, 30_000);
@@ -1630,15 +1685,19 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
 }
 
 async function handleApiError(response, tokenObj, message, model, chatId, parentId, files, retryCount, chatType, size, waitForCompletion, onChunk = null, options = {}, tools = null, toolChoice = null, systemMessage = null) {
+    // Nobody is listening any more: do not log an error or burn quota on retries
+    // for a normal client abort/cancel.
+    if (options.signal?.aborted) {
+        logDebug('Client disconnected; skipping error handling/retry');
+        return { error: 'Client disconnected', aborted: true, chatId };
+    }
+
     logRaw(JSON.stringify(response));
     const errorDetail = response.error || response.statusText
         || (typeof response.errorBody === 'string' ? response.errorBody.slice(0, 300) : 'unknown error');
     if (response.captcha || isCaptchaResponse(response)) logWarn(`Captcha flow: ${errorDetail}`);
     else logError(`Error getting response: ${errorDetail}`);
     if (response.errorBody) logDebug(`Error response body: ${response.errorBody}`);
-
-    // Nobody is listening any more: do not burn quota on retries.
-    if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
 
     // Captcha: the watcher already notified the user and waited for the slider
     // to be solved. The original browser fetch died when the WAF challenged it,
@@ -1647,12 +1706,15 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     // chat (full history is resent in `messages`). A captcha seen only in the
     // response body can't be waited on, so return an actionable message.
     const retryOpts = applyRetryReasoningSuppression(options, response);
+    // A fresh chat has no Qwen-side memory. The route supplies a self-contained
+    // transcript; fall back to the single message only for legacy callers.
+    const retryMessage = retryOpts.freshChatMessage || message;
     if (response.captcha || isCaptchaResponse(response)) {
         if (response.captcha && response.retryable && retryCount < MAX_RETRY_COUNT) {
             logInfo('Captcha solved; retrying request on a fresh chat');
-            if (chatId && !options.keepChat) deleteChatV2(chatId).catch(() => {});
+            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
             await delay(RETRY_DELAY);
-            return sendMessage(message, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
         }
         if (!response.captcha) notifyCaptcha('response-body');
         return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
@@ -1663,9 +1725,9 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     if (isChatInProgress(response)) {
         if (retryCount < MAX_RETRY_COUNT) {
             logWarn(`Qwen chat still in progress; retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
-            if (chatId && !options.keepChat) deleteChatV2(chatId).catch(() => {});
+            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
             await delay(RETRY_DELAY);
-            return sendMessage(message, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
         }
         return { error: 'Qwen is still generating the previous answer. Please retry shortly.', chatId };
     }
@@ -1678,9 +1740,9 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     if ((response.protocolTimeout || response.interrupted || isProtocolTimeoutError(response) || isNodeStreamTimeout(response)) && response.hasStreamedChunks !== true) {
         if (retryCount < MAX_RETRY_COUNT) {
             logWarn(`Stream timeout/interruption; retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
-            if (chatId && !options.keepChat) deleteChatV2(chatId).catch(() => {});
+            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
             await delay(RETRY_DELAY);
-            return sendMessage(message, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
         }
         return { error: 'Qwen did not respond in time. Please retry shortly.', chatId, timeout: true };
     }
@@ -1768,6 +1830,12 @@ function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolPar
 export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null, parentId = null, files = null, tools = null, toolChoice = null, systemMessage = null, chatType = 't2t', size = null, waitForCompletion = true, retryCount = 0, onChunk = null, options = {}) {
     if (!availableModels) availableModels = getAvailableModelsFromFile();
 
+    // Ownership is decided at entry, BEFORE createChatV2: only chats the proxy
+    // created may be deleted on error. A client-supplied chat_id belongs to the
+    // user and must survive retries (finding #2).
+    options = { ...options, chatCreatedHere: resolveChatOwnership(chatId, options.chatCreatedHere) };
+
+    await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized', chatId };
     if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
@@ -1791,7 +1859,16 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
     let chatAuthRetried = false;
     if (!chatId) {
         const newChatResult = await createChatV2(model, 'New chat', 0, chatType, tokenObj);
-        if (newChatResult.error) return { error: 'Failed to create chat: ' + newChatResult.error, status: newChatResult.status, unauthorized: newChatResult.unauthorized, quotaLimited: newChatResult.quotaLimited };
+        if (newChatResult.error) {
+            return {
+                error: newChatResult.captcha ? newChatResult.error : 'Failed to create chat: ' + newChatResult.error,
+                status: newChatResult.status,
+                unauthorized: newChatResult.unauthorized,
+                quotaLimited: newChatResult.quotaLimited,
+                ...(newChatResult.captcha ? { captcha: true } : {}),
+                ...(newChatResult.verification ? { verification: true } : {})
+            };
+        }
         chatId = newChatResult.chatId;
         chatAuthRetried = Boolean(newChatResult.authRetried);
         logInfo(`Created new chat v2 with ID: ${chatId}`);
@@ -1804,12 +1881,23 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
     }
     const messageContent = validated.content;
 
-    if (!model || model.trim() === '') {
-        model = DEFAULT_MODEL;
-    } else if (!isValidModel(model)) {
-        logWarn(`Model "${model}" not found in available list. Using default model.`);
-        model = DEFAULT_MODEL;
+    if (!model || model.trim() === '') model = DEFAULT_MODEL;
+    // Media (t2i/t2v) live in a different model space: AvailableModels.txt is the
+    // CHAT list and has no vl model. An explicit [] selects the static canonical
+    // table; unknown models are still rejected (no silent fallback). t2t keeps
+    // the synced-file gate.
+    const modelGateList = (chatType === 't2i' || chatType === 't2v') ? [] : getAvailableModelsFromFile();
+    const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, modelGateList);
+    if (!resolvedModel.model) {
+        logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason })}`);
+        return {
+            error: `Model "${model}" is not supported by this proxy.`,
+            status: 400,
+            unsupportedModel: true,
+            chatId
+        };
     }
+    model = resolvedModel.model;
     logInfo(`Using model: "${model}"`);
     if (chatType !== 't2t') {
         const typeLabels = { t2i: 'image', t2v: 'video' };
@@ -2104,6 +2192,7 @@ function extractVideoUrl(taskData) {
 }
 
 export async function pollQwenTaskStatus(taskId, waitForCompletion = false) {
+    await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized', task_id: taskId };
 
@@ -2158,6 +2247,7 @@ async function refreshTokenAfter401(browserContext, failedToken, tokenObj) {
 // --- createChatV2 ----------------------------------------------------------
 
 export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', retryCount = 0, chatType = 't2t', tokenObj = null, skipPageTokenSync = false, authRetried = false) {
+    await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized' };
 
@@ -2175,6 +2265,12 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
     }
 
     let page = null;
+    const releasePage = () => {
+        if (page) {
+            pagePool.releasePage(page);
+            page = null;
+        }
+    };
     try {
         page = await pagePool.getPage(browserContext);
         // On an auth retry the token was just refreshed/switched; do not let a
@@ -2198,19 +2294,52 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
                     headers,
                     body: JSON.stringify(data.payload)
                 });
-                if (response.ok) return { success: true, data: await response.json() };
-                return { success: false, status: response.status, errorBody: await response.text() };
+                // WAF sometimes answers HTTP 200 with HTML. `response.json()`
+                // throws a SyntaxError and hides the real status/body, so read
+                // text first and parse defensively (finding #4).
+                const text = await response.text();
+                let parsed = null;
+                let jsonParseError = null;
+                try { parsed = JSON.parse(text); } catch (e) { jsonParseError = String(e.message || e); }
+                return {
+                    success: response.ok && !jsonParseError,
+                    status: response.status,
+                    statusText: response.statusText,
+                    errorBody: text.slice(0, 2000),
+                    jsonParseError,
+                    data: parsed
+                };
             } catch (error) {
                 return { success: false, error: error.toString() };
             }
         }, requestBody);
 
-        pagePool.releasePage(page);
-        page = null;
-
         if (result.success && result.data.success) {
             logInfo(`Chat created: ${result.data.data.id}`);
+            releasePage();
             return { success: true, chatId: result.data.data.id, requestId: result.data.request_id, authRetried };
+        }
+
+        // WAF/captcha answers carry no `code`/`success:false`: e.g.
+        // { ret:["FAIL_SYS_USER_VALIDATE..."], data:{ url:"..._____tmd_____/punish" } }
+        // or an HTML challenge served with HTTP 200. Wait for the user, then
+        // retry creation on a fresh attempt (finding #4).
+        const bodyObj = result.data && typeof result.data === 'object' ? result.data : null;
+        const errorText = String(result.errorBody || result.error || '');
+        const wafFailure = Array.isArray(bodyObj?.ret) && /FAIL_SYS_USER_VALIDATE/i.test(String(bodyObj.ret[0] || ''));
+        const punishUrl = /_____tmd_____|baxia|captcha/i.test(String(bodyObj?.data?.url || ''));
+        if (wafFailure || punishUrl || isCaptchaResponse({ ...result, errorBody: errorText })) {
+            notifyCaptcha('create-chat');
+            const cleared = await waitForCaptchaClear(page);
+            if (cleared && retryCount < MAX_RETRY_COUNT) {
+                logWarn(`Captcha solved during chat creation; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
+                await delay(RETRY_DELAY);
+                releasePage();
+                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+            }
+            if (!cleared) logWarn('Captcha not solved before timeout during chat creation');
+            releasePage();
+            return { error: CAPTCHA_NOTICE, captcha: true, verification: true };
         }
 
         if (isUnauthorizedResult(result)) {
@@ -2230,6 +2359,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             // so chat creation and message sending stay consistent.
             tokenObj = refreshed;
             logInfo(`Retrying chat creation with refreshed token (attempt ${retryCount + 2})`);
+            releasePage();
             return createChatV2(model, title, retryCount + 1, chatType, tokenObj, true, true);
         }
 
@@ -2252,14 +2382,16 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         }
 
         const isTransient = result.status >= 500 && result.status < 600;
-        if (isTransient && retryCount < MAX_RETRY_COUNT) {
-            logWarn(`Chat creation: ${result.status}, retry ${retryCount + 1}/${MAX_RETRY_COUNT} after ${RETRY_DELAY}ms...`);
+        const isNetworkError = isRetryableNetworkError(result);
+        if ((isTransient || isNetworkError) && retryCount < MAX_RETRY_COUNT) {
+            logWarn(`Chat creation: ${result.status || result.error || 'network error'}, retry ${retryCount + 1}/${MAX_RETRY_COUNT} after ${RETRY_DELAY}ms...`);
             await delay(RETRY_DELAY);
+            releasePage();
             return createChatV2(model, title, retryCount + 1, chatType, tokenObj);
         }
 
-        const cleanError = isTransient
-            ? `Qwen API unavailable (${result.status}). Please try again later.`
+        const cleanError = (isTransient || isNetworkError)
+            ? `Qwen API unavailable${result.status ? ` (${result.status})` : ''}. Please try again later.`
             : (result.errorBody || result.error || 'Unknown error');
         logError(`Error creating chat: ${result.status || 'unknown'} (attempt ${retryCount + 1})`);
         return { error: cleanError, ...(result.status ? { status: result.status } : {}) };
@@ -2271,6 +2403,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         if (isProtocolTimeoutError({ error: text }) && retryCount < MAX_RETRY_COUNT) {
             logWarn(`Chat creation protocol timeout; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
             await delay(RETRY_DELAY);
+            releasePage();
             return createChatV2(model, title, retryCount + 1, chatType, tokenObj);
         }
         const protocolTimeout = isProtocolTimeoutError({ error: text });

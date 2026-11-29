@@ -40,16 +40,50 @@ check('estimates prompt_tokens and completion_tokens when upstream omits usage',
 });
 
 console.log('Model mapping coverage:');
-check('every model in src/AvailableModels.txt resolves cleanly', () => {
-    const models = fs.readFileSync('src/AvailableModels.txt', 'utf8')
-        .split('\n')
-        .map(l => l.trim())
-        .filter(l => l && !l.startsWith('#'));
-    assert.ok(models.includes('qwen3.5-omni-plus'));
-    for (const m of models) {
-        const resolved = resolveRequestedModel(m);
-        assert.ok(resolved.model, `expected ${m} to resolve, got null`);
+const syncedModels = fs.readFileSync('src/AvailableModels.txt', 'utf8')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !l.startsWith('#'));
+check('every model in src/AvailableModels.txt resolves cleanly against the synced list', () => {
+    assert.ok(syncedModels.includes('qwen3.5-omni-plus'));
+    for (const m of syncedModels) {
+        const resolved = resolveRequestedModel(m, 'qwen3.7-plus', syncedModels);
+        assert.equal(resolved.model, m, `expected ${m} to resolve, got ${resolved.model}`);
     }
+});
+check('alias whose canonical model is missing from the synced list is unsupported', () => {
+    const resolved = resolveRequestedModel('qwen3-max', 'qwen3.7-plus', syncedModels);
+    assert.equal(resolved.model, null);
+    assert.equal(resolved.reason, 'alias-not-available');
+});
+check('a newly synced model is accepted directly', () => {
+    const list = [...syncedModels, 'brand-new-synced-model'];
+    const resolved = resolveRequestedModel('brand-new-synced-model', 'qwen3.7-plus', list);
+    assert.equal(resolved.model, 'brand-new-synced-model');
+});
+check('alias whose canonical model is in the synced list still resolves', () => {
+    const resolved = resolveRequestedModel('qwen-vl', 'qwen3.7-plus', [...syncedModels, 'qwen3-vl-plus']);
+    assert.equal(resolved.model, 'qwen3-vl-plus');
+});
+
+console.log('Media model space (G1 – explicit [] opts out of the chat list):');
+check('G1: qwen3-vl-plus resolves with an explicit empty list (media)', () => {
+    const resolved = resolveRequestedModel('qwen3-vl-plus', 'qwen3.7-plus', []);
+    assert.equal(resolved.model, 'qwen3-vl-plus');
+});
+check('G1: qwen-vl alias resolves to qwen3-vl-plus with an empty list', () => {
+    const resolved = resolveRequestedModel('qwen-vl', 'qwen3.7-plus', []);
+    assert.equal(resolved.model, 'qwen3-vl-plus');
+});
+check('G1: unknown model with an empty list is unsupported (no silent fallback)', () => {
+    const resolved = resolveRequestedModel('totally-unknown', 'qwen3.7-plus', []);
+    assert.equal(resolved.model, null);
+    assert.equal(resolved.reason, 'unsupported');
+});
+check('G1: t2t gate unchanged — qwen3-max still alias-not-available with the file list', () => {
+    const resolved = resolveRequestedModel('qwen3-max', 'qwen3.7-plus', syncedModels);
+    assert.equal(resolved.model, null);
+    assert.equal(resolved.reason, 'alias-not-available');
 });
 
 console.log('Stream premature EOF detection:');
@@ -456,7 +490,7 @@ await checkAsync('P4: non-SSE 200 with nested data.code error -> 500', async () 
     assert.equal(res.status, 500);
 });
 
-const TOTAL_NEW = 2 + 1 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json
+const TOTAL_NEW = 2 + 4 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5 + 4; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json, G1-media
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

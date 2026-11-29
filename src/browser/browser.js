@@ -26,6 +26,7 @@ export async function initBrowser(visibleMode = true, skipManualRestart = false)
     if (browserInstance) return true;
 
     const cdpUrl = (process.env.QWEN_CDP_URL || '').trim();
+    const syncEndpoint = `http://127.0.0.1:${process.env.PORT || PORT}/api/session/sync`;
     logInfo(cdpUrl
         ? `Browser initialization: connecting to Chrome via CDP (${cdpUrl})...`
         : 'Browser initialization with Puppeteer Stealth...');
@@ -41,7 +42,12 @@ export async function initBrowser(visibleMode = true, skipManualRestart = false)
                 defaultViewport: { width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT }
             });
         } else {
+            // Persist the profile across restarts so a manual login is not lost
+            // (restartBrowserInHeadlessMode used to land on a fresh browser).
+            const profileDir = path.join(process.cwd(), SESSION_DIR, 'chrome-profile');
+            fs.mkdirSync(profileDir, { recursive: true });
             browserInstance = await puppeteer.launch({
+                userDataDir: profileDir,
                 headless: !visibleMode,
                 slowMo: visibleMode ? 30 : 0,
                 protocolTimeout: PUPPETEER_PROTOCOL_TIMEOUT_MS,
@@ -118,9 +124,23 @@ export async function initBrowser(visibleMode = true, skipManualRestart = false)
             };
         });
 
+        if (cdpUrl) {
+            // `targetcreated` fires while a new tab is still about:blank. Navigate
+            // the proxy-owned tab BEFORE registering the observer so it is a real
+            // Qwen page, and so pickProxyOwnedQwenPage() can find it on 401.
+            // A WAF challenge here must not abort browser init.
+            try {
+                await page.goto(CHAT_PAGE_URL, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT });
+            } catch (e) {
+                logWarn(`Could not navigate CDP tab to Qwen (observer still installed): ${String(e.message).slice(0, 120)}`);
+            }
+        }
+
         browserContext = page;
         if (cdpUrl) {
-            await installSessionHook(browserInstance, `http://127.0.0.1:${process.env.PORT || PORT}/api/session/sync`);
+            // installSessionHook registers the observer on all current and
+            // future tabs (including about:blank at `targetcreated` time).
+            await installSessionHook(browserInstance, syncEndpoint);
         }
         logInfo('Browser initialized with maximum anti-detection');
 

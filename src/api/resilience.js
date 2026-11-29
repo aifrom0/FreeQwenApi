@@ -135,3 +135,29 @@ export function nonStreamErrorBody(result = {}) {
 export function applyRetryReasoningSuppression(options = {}, response = {}) {
     return response?.hasStreamedReasoning ? { ...options, onReasoning: null } : options;
 }
+
+/**
+ * Chat ownership is decided at sendMessage() entry, BEFORE createChatV2. handleApiError()
+ * re-enters sendMessage() with the chat that was just created, so a plain `!chatId`
+ * would flip the flag to false and skip cleanup on captcha/in-progress/timeout paths.
+ * Keep the prior flag on same-chat retries; an invocation with no chatId always creates
+ * (and therefore owns) its chat — including fresh-chat retries started from a
+ * client-owned chat.
+ */
+export function resolveChatOwnership(chatId, priorFlag) {
+    if (!chatId) return true;
+    return priorFlag === undefined || priorFlag === null ? false : Boolean(priorFlag);
+}
+
+/**
+ * Pure mirror of routes.js cleanupEphemeralChat()'s delete decision: only hide
+ * chatId/parentId from the client when that chat will actually be deleted.
+ * `failed` must be computed exactly like the cleanup path (error or no choices).
+ */
+export function chatIdSurvivesCleanup(result, { autoDeleteAll = false, deleteFailed = false, keepChat = false, isMeta = false } = {}) {
+    if (!result?.chatId) return false;
+    if (isMeta || keepChat) return true;
+    const failed = Boolean(result?.error) || !Array.isArray(result?.choices) || result.choices.length === 0;
+    const shouldDelete = Boolean(autoDeleteAll) || (Boolean(deleteFailed) && failed);
+    return !shouldDelete;
+}

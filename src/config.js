@@ -56,7 +56,9 @@ export const PUPPETEER_PROTOCOL_TIMEOUT_MS = Number(process.env.PUPPETEER_PROTOC
 
 // --- Server ----------------------------------------------------------------
 export const PORT = Number(process.env.PORT) || 3264;
-export const HOST = process.env.HOST || '0.0.0.0';
+// Bind loopback by default: CDP + Authorization headers stay local unless the
+// operator explicitly opts into LAN exposure with HOST=0.0.0.0.
+export const HOST = process.env.HOST || '127.0.0.1';
 export const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'qwen3.7-plus';
 export const ALLOW_UNSCOPED_SESSION_CHAT_RESTORE = toBoolean(process.env.ALLOW_UNSCOPED_SESSION_CHAT_RESTORE);
 // Qwen chat history cleanup mode for proxy-created Qwen chats.

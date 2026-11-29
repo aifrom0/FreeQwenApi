@@ -437,7 +437,102 @@ function hasToolKey(value) {
     return TOOL_KEYS.some(k => Object.prototype.hasOwnProperty.call(value, k));
 }
 
+// Markdown-style fence scanner (finding #1). A fence opens only when a line starts
+// with 3+ backticks (up to 3 spaces of indentation) and closes on a line with at
+// least as many backticks and nothing but whitespace after them. While a fence is
+// open, any tool/json fence on an inner line is an *example* and must stay text —
+// e.g. a ````markdown block wrapping a ```tool_call block must not be executed.
+const FENCE_LINE = /^ {0,3}(`{3,})([^`]*)$/;
+const TOOL_FENCE_INFO = /^(tool_call|function_call|tool_code)(?![A-Za-z0-9_])/i;
+
+function scanFenceRegions(text) {
+    const regions = [];
+    let open = null;
+    let pos = 0;
+    while (pos < text.length) {
+        let nl = text.indexOf('\n', pos);
+        if (nl === -1) nl = text.length;
+        const line = text.slice(pos, nl);
+        const lineEnd = nl < text.length ? nl + 1 : nl;
+        const m = FENCE_LINE.exec(line);
+        if (m) {
+            const ticks = m[1].length;
+            const info = m[2].trim();
+            if (open) {
+                if (info === '' && ticks >= open.ticks) {
+                    regions.push({ start: open.start, openEnd: open.openEnd, closeStart: pos, end: lineEnd, info: open.info, closed: true, implicitClose: false });
+                    open = null;
+                } else if (!TOOL_FENCE_INFO.test(open.info) && TOOL_FENCE_INFO.test(info) && ticks >= open.ticks) {
+                    // Recovery heuristic: an UNCLOSED non-tool fence must not swallow
+                    // a real tool call that follows it (a missing ``` can otherwise
+                    // turn a legitimate call into plain text with no nudge). A tool
+                    // fence opener with at least as many backticks implicitly ends
+                    // the outer region at this line. A wider outer fence (e.g.
+                    // ````markdown wrapping ```tool_call) still shields its content
+                    // because of the ticks check — examples stay text.
+                    regions.push({ start: open.start, openEnd: open.openEnd, closeStart: pos, end: pos, info: open.info, closed: false, implicitClose: true });
+                    open = { start: pos, openEnd: lineEnd, ticks, info };
+                }
+                // Otherwise this line is content inside the open fence (a nested
+                // fence opening or an inner closing fence — both stay content).
+            } else {
+                open = { start: pos, openEnd: lineEnd, ticks, info };
+            }
+        }
+        pos = lineEnd;
+    }
+    if (open) regions.push({ start: open.start, openEnd: open.openEnd, closeStart: text.length, end: text.length, info: open.info, closed: false, implicitClose: false });
+    return regions;
+}
+
+// A closing fence is valid ONLY when its line consists of backticks (count >=
+// the opening ticks) followed by whitespace only — the same rule used by
+// scanFenceRegions(). A line like "``` do not run this" is content, not a close.
+function isValidFenceClose(text, matchEnd, openTicks) {
+    const tickStart = matchEnd - 3; // FENCE_CLOSE matches exactly three backticks
+    const lineStart = text.lastIndexOf('\n', tickStart - 1) + 1;
+    let lineEnd = text.indexOf('\n', tickStart);
+    if (lineEnd === -1) lineEnd = text.length;
+    const m = FENCE_LINE.exec(text.slice(lineStart, lineEnd));
+    return Boolean(m) && m[1].length >= openTicks && m[2].trim() === '';
+}
+
+// Opening ticks as seen on the line (FENCE_OPEN matches a 3-backtick prefix,
+// which can start one character into a wider ````fence).
+function fenceOpenTicks(text, cand) {
+    const lineStart = text.lastIndexOf('\n', cand.start - 1) + 1;
+    let lineEnd = text.indexOf('\n', cand.start);
+    if (lineEnd === -1) lineEnd = text.length;
+    const m = FENCE_LINE.exec(text.slice(lineStart, lineEnd));
+    return m ? m[1].length : 3;
+}
+
+function isNestedFenceCandidate(start, regions) {
+    return regions.some(r => start >= r.openEnd && start < r.closeStart);
+}
+
+// A ```json fence is executable only when the whole trimmed message consists of
+// those json fences and nothing else. A warning/example before or after the fence
+// (on a different line) means the model is illustrating the format, not calling a
+// tool (finding #1, cases A/B). Explicit ```tool_call fences keep the old behaviour:
+// prose before on its own line is fine, same-line prose is still a soft nudge.
+function jsonFencesAreWholeMessage(text) {
+    const regions = scanFenceRegions(text);
+    if (regions.length === 0) return false;
+    let cursor = 0;
+    for (const r of regions) {
+        // An unclosed (or implicitly closed) region is not a valid json fence:
+        // e.g. "``` do not run this" is a prose line, not a closing fence, and
+        // must never make the block look like a whole-message json call.
+        if (!r.closed || (r.info || '').split(/\s+/)[0].toLowerCase() !== 'json') return false;
+        if (text.slice(cursor, r.start).trim() !== '') return false;
+        cursor = Math.max(cursor, r.end);
+    }
+    return text.slice(cursor).trim() === '';
+}
+
 function* iterBlocks(text) {
+    const fenceRegions = scanFenceRegions(text);
     const candidates = [];
     FENCE_OPEN.lastIndex = 0;
     let m;
@@ -453,6 +548,17 @@ function* iterBlocks(text) {
     let consumedUpTo = 0;
     for (const cand of candidates) {
         if (cand.start < consumedUpTo) continue;
+        // A tool/json (or XML) candidate inside another fenced code block is an
+        // example, not a call — keep it as text (finding #1, nested cases C/D).
+        if (isNestedFenceCandidate(cand.start, fenceRegions)) continue;
+        // A region implicitly ended by a following tool fence was never really
+        // closed. Its own json block must stay text (do not consume later
+        // candidates — the tool call after it is legitimate).
+        // Region starts at the line beginning (FENCE_LINE allows up to 3 spaces),
+        // while FENCE_OPEN starts at the first backtick — match by containment,
+        // not by identical offsets (Z1/Z5: indented unclosed json fence).
+        const ownRegion = fenceRegions.find(r => r.start <= cand.start && cand.start < r.openEnd);
+        if (ownRegion?.implicitClose && cand.kind === 'json') continue;
 
         if (cand.isXml) {
             XML_TAG_CLOSE.lastIndex = cand.endOpen;
@@ -503,14 +609,18 @@ function* iterBlocks(text) {
             continue;
         }
 
-        // Fence block: find closing ``` after endOpen
+        // Fence block: find a VALID closing ``` after endOpen. The close line
+        // must be backticks (at least as many as the opener) plus whitespace only:
+        // "``` do not run this" keeps the fence open (F1/F2).
+        const openTicks = fenceOpenTicks(text, cand);
         FENCE_CLOSE.lastIndex = fenceCloseSearchStart(text, cand.endOpen);
         let close = null;
         let cm;
         while ((cm = FENCE_CLOSE.exec(text)) !== null) {
-            // ensure it's a fence close on its own line-ish; accept any ```
-            close = cm;
-            break;
+            if (isValidFenceClose(text, cm.index + cm[0].length, openTicks)) {
+                close = cm;
+                break;
+            }
         }
 
         // Safety: an unclosed fence is treated differently depending on kind:
@@ -716,6 +826,7 @@ export function parseToolCalls(text, allowedNames = null, requiredByName = null)
 
     // 1) Structured blocks (fenced/XML)
     const blocks = [...iterBlocks(text)];
+    const wholeJsonFences = jsonFencesAreWholeMessage(text);
 
     // Filter out "mid-sentence" blocks: if there is non-whitespace prose on the
     // same line immediately before the block opening, the model is explaining the
@@ -726,6 +837,10 @@ export function parseToolCalls(text, allowedNames = null, requiredByName = null)
     for (const block of blocks) {
         const lineStart = text.lastIndexOf('\n', block.start) + 1;
         if (block.kind === 'json') {
+            // ```json is only executable when the entire message is json fences.
+            // Prose before/after (on another line) means "here is an example" — keep
+            // it as answer text, with no call and no nudge (finding #1 A/B).
+            if (!wholeJsonFences) continue;
             const prefix = text.slice(lineStart, block.start).trim();
             if (prefix.length === 0 && !block.malformed && isJsonFenceToolCall(block.data, allowed)) {
                 validBlocks.push(block);
