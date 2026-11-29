@@ -1,6 +1,25 @@
 // Pure helpers for recovering from Qwen 401s. No browser I/O here so
 // scripts/core/verify-auth-retry.mjs can exercise the decisions offline.
 
+// Qwen's SPA can take ~30-60s after a forced reload to mint a fresh token;
+// 30s was too tight in production and caused 8-attempt retry storms.
+export const TOKEN_NATURAL_ROTATION_WAIT_MS = 3_000;
+export const TOKEN_FORCE_RELOAD_POLL_MS = 75_000;
+
+// Coalesce concurrent 401 recoveries into one reload+poll. Without this,
+// parallel or rapid-fire requests each reload the same tab, destroying the
+// SPA boot that was about to produce a fresh token (livelock).
+export function createSingleflight() {
+    let inflight = null;
+    return async function run(fn) {
+        if (inflight) return inflight;
+        inflight = Promise.resolve()
+            .then(fn)
+            .finally(() => { inflight = null; });
+        return inflight;
+    };
+}
+
 // Qwen sometimes answers with HTTP 200 and a body like
 // { success: false, data: { code: "unauthorized", details: "401 Unauthorized" } }
 // - treat it exactly like an HTTP 401.

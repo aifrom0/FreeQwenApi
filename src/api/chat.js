@@ -16,7 +16,8 @@ import {
     parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall
 } from './toolCalls.js';
 import {
-    isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage
+    isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage,
+    createSingleflight, TOKEN_NATURAL_ROTATION_WAIT_MS, TOKEN_FORCE_RELOAD_POLL_MS
 } from './authRecovery.js';
 import {
     CAPTCHA_NOTICE, detectCaptchaSignal, isCaptchaResponse, isChatInProgress,
@@ -699,8 +700,9 @@ async function waitForFreshToken(browserContext, timeoutMs = 12_000, excludeToke
 // Qwen often installs the replacement token several MINUTES after the old JWT
 // expires. Waiting 12s is then guaranteed to fail. Force it: reload a tab the
 // proxy owns (never the human's tab) with the token removed so the SPA asks the
-// session cookie for a new one, then poll all tabs on the same origin.
-async function forceFreshTokenByReload(browserContext, excludeToken = null, timeoutMs = 30_000) {
+// session cookie for a new one, then poll all tabs on the same origin. 75s
+// window: observed in prod the SPA can need ~30-60s to mint a new token.
+async function forceFreshTokenByReload(browserContext, excludeToken = null, timeoutMs = TOKEN_FORCE_RELOAD_POLL_MS) {
     const base = getBrowserContext() || browserContext;
     const browser = (base && typeof base.browser === 'function') ? base.browser() : null;
     if (!browser || typeof browser.pages !== 'function') return null;
@@ -742,6 +744,7 @@ async function forceFreshTokenByReload(browserContext, excludeToken = null, time
         return null;
     }
     const token = await pollForFreshToken(browserContext, timeoutMs, excludeToken, true);
+    if (!token) logWarn(`Token refresh poll timed out after ${timeoutMs}ms`);
     if (!token && fallbackPage) {
         const idx = pagePool.pages.indexOf(fallbackPage);
         if (idx !== -1) pagePool.pages.splice(idx, 1);
@@ -750,11 +753,23 @@ async function forceFreshTokenByReload(browserContext, excludeToken = null, time
     return token;
 }
 
+const runTokenRecovery = createSingleflight();
+
 // Shared 401 recovery: give natural rotation a short chance, then force it.
+// Singleflight: concurrent/rapid-fire 401s coalesce into one reload+poll so
+// they cannot destroy each other's SPA boot (observed 8x retry livelock).
 export async function recoverBrowserToken(browserContext, failedToken) {
-    const natural = await pollForFreshToken(browserContext, 3_000, failedToken);
-    if (natural) return natural;
-    return forceFreshTokenByReload(browserContext, failedToken, 30_000);
+    return runTokenRecovery(async () => {
+        const natural = await pollForFreshToken(browserContext, TOKEN_NATURAL_ROTATION_WAIT_MS, failedToken);
+        if (natural) return natural;
+        const forced = await forceFreshTokenByReload(browserContext, failedToken, TOKEN_FORCE_RELOAD_POLL_MS);
+        if (forced) return forced;
+        // A caller may have passed a stale failedToken while another recovery
+        // already swapped in a different live token. One cheap re-read avoids
+        // returning 401 when a usable token is already there.
+        const current = await readTokenFromQwenTab(browserContext, { includeOwned: true });
+        return isUsableRefreshedToken(current, null) ? current : null;
+    });
 }
 
 // Single-account mode: the live Qwen tab is the source of truth. Take its
