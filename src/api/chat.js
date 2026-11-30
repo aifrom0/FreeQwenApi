@@ -13,7 +13,9 @@ import {
 } from './reasoning.js';
 import {
     createNativeToolCallAccumulator, collectNativeCall, flushNativeToolCalls,
-    parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall
+    parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall,
+    enforceToolChoice,
+    forcedToolName
 } from './toolCalls.js';
 import {
     isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage,
@@ -1736,6 +1738,33 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
     return browserResult;
 }
 
+// A fresh chat has no Qwen-side memory. The route supplies a self-contained
+// transcript and, when the old chat already held earlier files, a rebuilder that
+// re-attaches them. Legacy callers fall back to the single message.
+async function resolveFreshChatInput(options, message, files) {
+    if (typeof options.prepareFreshChat !== 'function') {
+        return { message: options.freshChatMessage || message, files, options };
+    }
+    let rebuilt;
+    try {
+        rebuilt = await options.prepareFreshChat();
+    } catch (error) {
+        return { error: error.message };
+    }
+    if (rebuilt.error) return { error: rebuilt.error };
+    return {
+        message: rebuilt.message,
+        files: rebuilt.files,
+        // Later retries reuse this input instead of uploading everything again.
+        options: {
+            ...options,
+            prepareFreshChat: null,
+            freshChatMessage: rebuilt.message,
+            tokenObj: rebuilt.tokenObj || options.tokenObj
+        }
+    };
+}
+
 async function handleApiError(response, tokenObj, message, model, chatId, parentId, files, retryCount, chatType, size, waitForCompletion, onChunk = null, options = {}, tools = null, toolChoice = null, systemMessage = null) {
     // Nobody is listening any more: do not log an error or burn quota on retries
     // for a normal client abort/cancel.
@@ -1758,15 +1787,18 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     // chat (full history is resent in `messages`). A captcha seen only in the
     // response body can't be waited on, so return an actionable message.
     const retryOpts = applyRetryReasoningSuppression(options, response);
-    // A fresh chat has no Qwen-side memory. The route supplies a self-contained
-    // transcript; fall back to the single message only for legacy callers.
-    const retryMessage = retryOpts.freshChatMessage || message;
+    const retryOnFreshChat = async () => {
+        if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
+        await delay(RETRY_DELAY);
+        const input = await resolveFreshChatInput(retryOpts, message, files);
+        if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
+        if (input.error) return { error: `Retry on a new chat failed: ${input.error}`, status: 502, chatId };
+        return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, input.options);
+    };
     if (response.captcha || isCaptchaResponse(response)) {
         if (response.captcha && response.retryable && retryCount < MAX_RETRY_COUNT) {
             logInfo('Captcha solved; retrying request on a fresh chat');
-            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
-            await delay(RETRY_DELAY);
-            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return retryOnFreshChat();
         }
         if (!response.captcha) notifyCaptcha('response-body');
         return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
@@ -1777,9 +1809,7 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     if (isChatInProgress(response)) {
         if (retryCount < MAX_RETRY_COUNT) {
             logWarn(`Qwen chat still in progress; retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
-            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
-            await delay(RETRY_DELAY);
-            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return retryOnFreshChat();
         }
         return { error: 'Qwen is still generating the previous answer. Please retry shortly.', chatId };
     }
@@ -1792,9 +1822,7 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     if ((response.protocolTimeout || response.interrupted || isProtocolTimeoutError(response) || isNodeStreamTimeout(response)) && response.hasStreamedChunks !== true) {
         if (retryCount < MAX_RETRY_COUNT) {
             logWarn(`Stream timeout/interruption; retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
-            if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
-            await delay(RETRY_DELAY);
-            return sendMessage(retryMessage, model, null, null, files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, retryOpts);
+            return retryOnFreshChat();
         }
         return { error: 'Qwen did not respond in time. Please retry shortly.', chatId, timeout: true };
     }
@@ -1860,7 +1888,7 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
 // retry. The old code only did it for the first answer, so a valid text tool
 // call in the retried answer leaked into `content` as plain text (see the
 // `todowrite` fence left as text in opencode session ses_df45b870...).
-function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams) {
+function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams, toolChoice = null) {
     if (!response?.success || response.isTask || !allowedToolNames || !response.data) {
         return { merged: [], dropped: [], textDropped: [], cleanText: '' };
     }
@@ -1868,15 +1896,17 @@ function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolPar
     const nativeCalls = Array.isArray(response.data.native_tool_calls) ? response.data.native_tool_calls : [];
     const nativeDropped = Array.isArray(response.data.native_tool_dropped) ? response.data.native_tool_dropped : [];
     const parsed = parseToolCalls(content, allowedToolNames, requiredToolParams);
-    const merged = mergeToolCalls(nativeCalls, parsed.calls);
-    const dropped = [...nativeDropped, ...parsed.dropped];
+    // Declared is not enough: a forced tool_choice permits exactly one tool.
+    const choice = enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
+    const merged = choice.calls;
+    const dropped = [...nativeDropped, ...parsed.dropped, ...choice.dropped];
 
     if (merged.length > 0) response.data.tool_calls_normalized = merged;
     else delete response.data.tool_calls_normalized;
     if (dropped.length > 0) response.data.tool_calls_dropped = dropped;
     // Prose around the call must survive even when normalized calls are present.
     response.data.tool_calls_clean_text = parsed.text;
-    return { merged, dropped, textDropped: parsed.dropped, cleanText: parsed.text };
+    return { merged, dropped, textDropped: [...parsed.dropped, ...choice.dropped], cleanText: parsed.text };
 }
 
 export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null, parentId = null, files = null, tools = null, toolChoice = null, systemMessage = null, chatType = 't2t', size = null, waitForCompletion = true, retryCount = 0, onChunk = null, options = {}) {
@@ -1985,6 +2015,10 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             saveAuthToken(authToken);
         }
 
+        // Creating the chat or waiting on a captcha takes time: the client may
+        // have pressed stop meanwhile.
+        if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
+
         logInfo('Sending request to API v2...');
 
         const validationTools = toolChoice === 'none'
@@ -2018,10 +2052,10 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
         // retry when the model answered normally in text.
         const canNudgeRetry = collectOnly || typeof onChunk !== 'function';
         if (response.success && !response.isTask && allowedToolNames && !options._toolRetryDone) {
-            const first = finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams);
+            const first = finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams, toolChoice);
             const retryDecision = shouldRetryToolCall({ merged: first.merged, dropped: first.textDropped, toolChoice });
-            if (canNudgeRetry && retryDecision) {
-                const names = Array.from(allowedToolNames).join(', ');
+            if (canNudgeRetry && retryDecision && !options.signal?.aborted) {
+                const names = forcedToolName(toolChoice) || Array.from(allowedToolNames).join(', ');
                 const isSoft = retryDecision === 'soft';
                 let nudge;
                 if (isSoft) {
@@ -2047,7 +2081,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                 const retryResponse = await executeApiRequest(page, apiUrl, retryPayload, authToken, streamChunk, retryStreamReasoning, apiOptions);
                 if (retryResponse?.data) retryResponse.data._toolRetryDone = true;
                 // Parse the retry — otherwise its tool call stays as text.
-                const retryResult = finalizeToolCallsInResponse(retryResponse, allowedToolNames, requiredToolParams);
+                const retryResult = finalizeToolCallsInResponse(retryResponse, allowedToolNames, requiredToolParams, toolChoice);
 
                 // Fix C: for a soft-nudge retry, only adopt the new response if it produced
                 // a real tool call. If the retry failed (network/500) or returned no tool call
@@ -2069,7 +2103,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                 }
             }
         } else if (response?.success && !response?.isTask && allowedToolNames) {
-            finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams);
+            finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams, toolChoice);
         }
 
         if (response.success && response.isTask) {

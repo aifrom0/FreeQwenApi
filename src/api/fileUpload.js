@@ -70,7 +70,7 @@ function attachmentFromPart(part) {
     return null;
 }
 
-export async function attachmentSourceToBuffer(source, fallbackMime = 'image/png', fallbackName = '') {
+export async function attachmentSourceToBuffer(source, fallbackMime = 'image/png', fallbackName = '', { signal = null } = {}) {
     if (typeof source !== 'string' || !source.trim()) throw new Error('Empty attachment source');
 
     if (source.startsWith('data:')) {
@@ -85,7 +85,7 @@ export async function attachmentSourceToBuffer(source, fallbackMime = 'image/png
     }
 
     if (/^https?:\/\//i.test(source)) {
-        const response = await fetch(source);
+        const response = await fetch(source, signal ? { signal } : undefined);
         if (!response.ok) throw new Error(`Failed to download attachment: HTTP ${response.status}`);
         const buffer = Buffer.from(await response.arrayBuffer());
         if (!buffer.length) throw new Error('Empty attachment data');
@@ -200,12 +200,14 @@ function setCachedAttachment(cacheKey, value) {
     });
 }
 
-async function uploadAttachmentSource({ source, kind = 'image', filename: hintName = null, mime: hintMime = null }, tokenObj = null) {
+async function uploadAttachmentSource({ source, kind = 'image', filename: hintName = null, mime: hintMime = null }, tokenObj = null, signal = null) {
     const { buffer, mime, ext, lastModified } = await attachmentSourceToBuffer(
         source,
         hintMime || (kind === 'image' ? 'image/png' : 'application/pdf'),
-        hintName || ''
+        hintName || '',
+        { signal }
     );
+    signal?.throwIfAborted();
     const activeToken = tokenObj?.token || null;
     const accountScope = tokenObj?.id || (activeToken ? decodeTokenInfo(activeToken).accountId : null) || 'default';
     const hash = crypto.createHash('sha256').update(buffer).digest('hex');
@@ -229,6 +231,7 @@ async function uploadAttachmentSource({ source, kind = 'image', filename: hintNa
         fs.writeFileSync(tempPath, buffer);
         logInfo(`[attachment] Uploading ${filename} (${buffer.length} bytes, ${mime}, type=${stsFileType})`);
         const stsData = await getStsToken({ filename, filesize: String(buffer.length), filetype: stsFileType }, tokenObj);
+        signal?.throwIfAborted();
         const uploaded = await uploadFile(tempPath, stsData);
         const fileObj = buildQwenAttachmentFile(stsData, uploaded, { filename, size: buffer.length, mime, lastModified, kind }, activeToken);
         setCachedAttachment(cacheKey, fileObj);
@@ -330,10 +333,25 @@ export function collectImageParts(messages, { includeHistory = false } = {}) {
     return result;
 }
 
+// Names an attachment in error messages without leaking signed URL queries or
+// echoing base64 data.
+function describeAttachment({ source, kind, filename }, ordinal) {
+    const label = `${kind} #${ordinal}`;
+    if (filename) return `${label} "${filename}"`;
+    try {
+        const url = new URL(source);
+        if (url.protocol === 'http:' || url.protocol === 'https:') {
+            const shown = `${url.origin}${url.pathname}`;
+            return `${label} (${shown.length > 120 ? `${shown.slice(0, 117)}...` : shown})`;
+        }
+    } catch { /* raw base64 or data URL */ }
+    return label;
+}
+
 // Converts OpenAI `image_url` / internal `image` / `file` / `input_file` parts
 // into Qwen OSS attachments, then strips them from content - Qwen expects
 // attachments in messages[].files, not inside messages[].content.
-export async function prepareOpenAIImages(messages, { includeHistory = false, tokenObj = null } = {}) {
+export async function prepareOpenAIImages(messages, { includeHistory = false, tokenObj = null, signal = null } = {}) {
     if (!Array.isArray(messages)) return { files: [], error: null, tokenObj: null };
 
     const { currentParts, touchedMessages, currentMessage } = collectImageParts(messages, { includeHistory });
@@ -350,18 +368,21 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
 
     const files = [];
     const currentTurnErrors = [];
-    const allErrors = [];
+    let currentTurnCount = 0;
+    const aborted = () => ({ files: [], error: null, aborted: true, tokenObj: resolvedTokenObj });
     for (const item of currentParts) {
+        if (signal?.aborted) return aborted();
         const { msg, part, kind, placeholderNode } = item;
         const isCurrentTurn = msg === currentMessage;
+        if (isCurrentTurn) currentTurnCount++;
         try {
-            files.push(await uploadAttachmentSource(item, resolvedTokenObj));
+            files.push(await uploadAttachmentSource(item, resolvedTokenObj, signal));
             const index = msg.content.indexOf(part);
             if (index !== -1) msg.content.splice(index, 1);
         } catch (error) {
+            if (signal?.aborted) return aborted();
             logError(`[attachment] Failed to upload ${kind}${isCurrentTurn ? '' : ' (history)'}: ${error.message}`);
-            allErrors.push(error.message);
-            if (isCurrentTurn) currentTurnErrors.push(error.message);
+            if (isCurrentTurn) currentTurnErrors.push(`${describeAttachment(item, currentTurnCount)}: ${error.message}`);
             const failText = kind === 'image' ? '[image upload failed]' : '[file upload failed]';
             const index = msg.content.indexOf(part);
             if (index !== -1) {
@@ -377,13 +398,16 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
         msg.content = collapseImageMessageContent(msg.content);
     }
 
-    // Only block the whole request when a *current-turn* attachment failed and
-    // nothing at all was uploaded. History failures leave a placeholder text in
-    // content and are silently degraded — an old 404 image must not freeze the
-    // entire conversation (R4 regression).
-    const currentTurnHadAttachments = currentParts.some(item => item.msg === currentMessage);
-    if (currentTurnHadAttachments && !files.length && currentTurnErrors.length) {
-        return { files: [], error: `Attachment upload failed: ${currentTurnErrors[0]}`, tokenObj: resolvedTokenObj };
+    if (signal?.aborted) return aborted();
+
+    // Every attachment of a NEW turn must reach Qwen, otherwise it answers as if
+    // the file never existed. History failures only leave a placeholder (an old
+    // 404 image must not freeze the conversation), and so does a turn that was
+    // already answered (agent tool loop) while something else still uploads.
+    const answered = messages.slice(messages.indexOf(currentMessage) + 1).some(m => m?.role === 'assistant');
+    if (currentTurnErrors.length && (!answered || !files.length)) {
+        const error = `Attachment upload failed (${currentTurnErrors.length} of ${currentTurnCount}): ${currentTurnErrors.join('; ')}`;
+        return { files: [], error, tokenObj: resolvedTokenObj };
     }
     // A text-less attachment message still needs a prompt for Qwen to answer.
     for (const msg of touchedMessages) {

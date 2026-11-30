@@ -1250,6 +1250,28 @@ export function mergeToolCalls(nativeCalls = [], textCalls = []) {
     return merged;
 }
 
+/** Function name forced by tool_choice ({type:'function',function:{name}} or {name}). */
+export function forcedToolName(toolChoice) {
+    if (!toolChoice || typeof toolChoice !== 'object') return null;
+    const name = toolChoice.function?.name || toolChoice.name;
+    return typeof name === 'string' && name.trim() ? name.trim() : null;
+}
+
+/** When tool_choice forces one function, reject every call to any other tool. */
+export function enforceToolChoice(calls, toolChoice) {
+    const forced = forcedToolName(toolChoice);
+    if (!forced) return { calls: calls || [], dropped: [] };
+    const wanted = normalizeToolName(forced);
+    const kept = [];
+    const dropped = [];
+    for (const call of calls || []) {
+        const name = call?.function?.name || '';
+        if (normalizeToolName(name) === wanted) kept.push(call);
+        else dropped.push(`tool "${name}" rejected: tool_choice requires "${forced}"`);
+    }
+    return { calls: kept, dropped };
+}
+
 /**
  * Decide whether sendMessage should issue a one-shot nudge retry when tools were
  * declared. Plain-text replies under tool_choice="auto" are left alone; only

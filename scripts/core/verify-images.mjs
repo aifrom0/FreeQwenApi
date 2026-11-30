@@ -184,5 +184,36 @@ await checkAsync('resending a failed image with includeHistory:true keeps error 
     }
 });
 
+// The new turn must be complete; earlier turns may degrade to a placeholder.
+async function withImageServer(fn) {
+    const savedFetch = globalThis.fetch;
+    // "missing" URLs 404; the others fail later only if an upload is attempted.
+    globalThis.fetch = async (url) => String(url).includes('missing')
+        ? new Response('Not Found', { status: 404 })
+        : new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+    try { await fn(); } finally { globalThis.fetch = savedFetch; }
+}
+
+await checkAsync('a failed new attachment is reported by name without its URL query', async () => {
+    await withImageServer(async () => {
+        const messages = [{ role: 'user', content: [text('look'), img('https://example.com/missing.png?sig=SECRET')] }];
+        const result = await prepareOpenAIImages(messages, { tokenObj: { id: 'acc', token: 't' } });
+        assert.match(result.error, /1 of 1/);
+        assert.match(result.error, /https:\/\/example\.com\/missing\.png/);
+        assert.ok(!result.error.includes('SECRET'));
+    });
+});
+
+await checkAsync('an aborted request uploads nothing', async () => {
+    await withImageServer(async () => {
+        const controller = new AbortController();
+        controller.abort();
+        const messages = [{ role: 'user', content: [text('look'), img('https://example.com/a.png')] }];
+        const result = await prepareOpenAIImages(messages, { tokenObj: { id: 'acc', token: 't' }, signal: controller.signal });
+        assert.equal(result.aborted, true);
+        assert.equal(result.files.length, 0);
+    });
+});
+
 console.log(`checks: ${checks}`);
 console.log('PASS');

@@ -10,7 +10,9 @@ import {
     toolRequiredParams,
     messagesToQwenPrompt,
     toolNames,
-    shouldRetryToolCall
+    shouldRetryToolCall,
+    forcedToolName,
+    enforceToolChoice
 } from '../../src/api/toolCalls.js';
 
 let checks = 0;
@@ -830,7 +832,35 @@ check('guard: indented unclosed json fence alone is never executed', () => {
     assert.equal(r.calls.length, 0);
 });
 
-const TOTAL = 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
+// A forced tool_choice permits exactly one tool, even if others are declared.
+const forcedChoice = { type: 'function', function: { name: 'get_weather' } };
+const callOf = (name) => ({ id: name, type: 'function', function: { name, arguments: '{}' } });
+
+check('tool_choice: forced name is read from both object shapes', () => {
+    assert.equal(forcedToolName(forcedChoice), 'get_weather');
+    assert.equal(forcedToolName({ type: 'tool', name: 'get_weather' }), 'get_weather');
+    for (const choice of [null, 'auto', 'required', 'none', {}]) assert.equal(forcedToolName(choice), null);
+});
+
+check('tool_choice: another declared tool is rejected, the forced one kept', () => {
+    const r = enforceToolChoice([callOf('search_files'), callOf('get_weather')], forcedChoice);
+    assert.deepEqual(r.calls.map(c => c.function.name), ['get_weather']);
+    assert.equal(r.dropped.length, 1);
+});
+
+check('tool_choice: only wrong calls => nothing returned and a retry is requested', () => {
+    const r = enforceToolChoice([callOf('search_files')], forcedChoice);
+    assert.equal(r.calls.length, 0);
+    assert.equal(shouldRetryToolCall({ merged: r.calls, dropped: r.dropped, toolChoice: forcedChoice }), true);
+});
+
+check('tool_choice: auto/required leave calls untouched', () => {
+    for (const choice of [null, 'auto', 'required']) {
+        assert.equal(enforceToolChoice([callOf('search_files')], choice).calls.length, 1);
+    }
+});
+
+const TOTAL = 4 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

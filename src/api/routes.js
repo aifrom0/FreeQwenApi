@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt } from './toolCalls.js';
+import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -375,12 +375,15 @@ const router = express.Router();
 // SSE comment lines keep clients/proxies from timing out while Qwen is working.
 const SSE_HEARTBEAT_MS = Number(process.env.SSE_HEARTBEAT_MS) || 15_000;
 
-// Aborts when the client goes away before the response is finished.
+// Aborts when the client goes away before the response is finished. Create it
+// before the first await: a 'close' that already fired is never replayed.
 function clientAbortSignal(res) {
     const controller = new AbortController();
-    res.on('close', () => {
+    const abortIfUnfinished = () => {
         if (!res.writableEnded) controller.abort();
-    });
+    };
+    res.on('close', abortIfUnfinished);
+    if (res.destroyed) abortIfUnfinished();
     return controller.signal;
 }
 
@@ -391,6 +394,33 @@ function startSseHeartbeat(res) {
     beat();
     const timer = setInterval(beat, SSE_HEARTBEAT_MS);
     res.on('close', () => clearInterval(timer));
+}
+
+// --- Fresh-chat retry input -------------------------------------------------
+
+// prepareOpenAIImages() splices content arrays: copy them and their messages.
+function cloneMessages(messages) {
+    return messages.map(msg => (msg && typeof msg === 'object'
+        ? { ...msg, content: Array.isArray(msg.content) ? [...msg.content] : msg.content }
+        : msg));
+}
+
+// A retry that switches to a brand-new Qwen chat has neither the history nor its
+// attachments there: rebuild both from the client's original messages.
+async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal }) {
+    const messages = cloneMessages(originalMessages);
+    const prepared = await prepareOpenAIImages(messages, { includeHistory: true, signal });
+    if (prepared.aborted) return { error: 'Client disconnected' };
+    if (prepared.error) return { error: prepared.error };
+    const hasTools = Array.isArray(tools) && tools.length > 0;
+    // Attachments the client passed ready-made in messages[].files.
+    const clientFiles = hasTools ? [] : messages.filter(m => m?.role === 'user').flatMap(m => m.files || []);
+    const uniqueClientFiles = [...new Map(clientFiles.map(f => [f?.id || f?.url || f, f])).values()];
+    return {
+        message: hasTools ? messagesToQwenPrompt(messages, tools, toolChoice) : buildStatelessTranscript(messages),
+        files: [...uniqueClientFiles, ...prepared.files],
+        tokenObj: prepared.tokenObj
+    };
 }
 
 // --- Multer for file uploads ------------------------------------------------
@@ -780,16 +810,18 @@ function resolveToolCalls(result, combinedTools, toolChoice = null) {
     if (normalized) {
         // chat.js sends the prose with the fence/JSON removed; keep it instead
         // of silently dropping it when tool_calls are present.
+        const choice = enforceToolChoice(normalized, toolChoice);
         return {
-            calls: normalizeOpenAIToolCalls(normalized),
-            dropped: result?.tool_calls_dropped || result?.native_tool_dropped || [],
+            calls: normalizeOpenAIToolCalls(choice.calls),
+            dropped: [...(result?.tool_calls_dropped || result?.native_tool_dropped || []), ...choice.dropped],
             cleanText: typeof result?.tool_calls_clean_text === 'string' ? result.tool_calls_clean_text : ''
         };
     }
     const content = result?.choices?.[0]?.message?.content || '';
     const parsed = parseToolCalls(content, allowed, required);
-    const calls = normalizeOpenAIToolCalls(mergeToolCalls(nativeCalls, parsed.calls));
-    const dropped = [...(result?.native_tool_dropped || []), ...parsed.dropped];
+    const choice = enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
+    const calls = normalizeOpenAIToolCalls(choice.calls);
+    const dropped = [...(result?.native_tool_dropped || []), ...parsed.dropped, ...choice.dropped];
     // parsed.text is the prose with fence blocks stripped out
     const cleanText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
     return { calls, dropped, cleanText };
@@ -1378,6 +1410,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
     router.post('/chat/completions', async (req, res) => {
         try {
             const { messages, model, stream, tools, functions, tool_choice, chatId } = req.body;
+            // Watch for "stop" from the start: attachment uploads take a while.
+            const signal = clientAbortSignal(res);
             const reasoningOptions = reasoningOptionsFromEffort(req.body?.reasoning_effort);
             if (reasoningOptions.reasoningMode) {
                 logInfo(`Reasoning effort '${reasoningOptions.reasoningEffort}' -> Qwen mode '${reasoningOptions.reasoningMode}'`);
@@ -1448,6 +1482,12 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
 
             const hasTools = Array.isArray(combinedTools) && combinedTools.length > 0;
 
+            const forcedTool = forcedToolName(tool_choice);
+            if (forcedTool && hasTools
+                && ![...toolNames(combinedTools)].some(name => normalizeToolName(name) === normalizeToolName(forcedTool))) {
+                return res.status(400).json({ error: { message: `tool_choice names an undeclared tool: "${forcedTool}"`, type: 'invalid_request_error' } });
+            }
+
             // A prompt carrying the whole transcript needs no Qwen-side memory:
             // reusing a chat would duplicate the context on every turn.
             const selfContained = hasTools || hasOpenAIToolState(messages);
@@ -1466,9 +1506,16 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             // requests), include attachments from earlier history turns too.
             let imageFiles = [];
             let attachmentTokenObj = null;
+            const isNewQwenChat = isMeta || !resolveQwenChatId(effectiveChatId);
+            // Continuing a Qwen chat uploads only this turn. Keep the untouched
+            // input so a retry that must switch chats can re-attach everything.
+            const originalMessages = isNewQwenChat ? null : cloneMessages(messages);
             if (Array.isArray(messages)) {
-                const isNewQwenChat = isMeta || !resolveQwenChatId(effectiveChatId);
-                const preparedImages = await prepareOpenAIImages(messages, { includeHistory: isNewQwenChat });
+                const preparedImages = await prepareOpenAIImages(messages, { includeHistory: isNewQwenChat, signal });
+                if (preparedImages.aborted || signal.aborted) {
+                    logInfo('Client disconnected during attachment upload; nothing sent to Qwen');
+                    return res.end();
+                }
                 if (preparedImages.error) {
                     return res.status(400).json({ error: { message: preparedImages.error, type: 'invalid_request_error' } });
                 }
@@ -1513,6 +1560,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             // new Qwen chat with no memory, so resend a self-contained transcript.
             // Tool routes already folded it into messageContent via messagesToQwenPrompt.
             const freshChatMessage = hasTools ? messageContent : buildStatelessTranscript(messages);
+            const prepareFreshChat = originalMessages
+                ? () => buildFreshChatInput(originalMessages, { tools: combinedTools, toolChoice: tool_choice, signal })
+                : null;
 
             // qwenTools: only used for native-call collection when NOT using prompt-based tools
             // When hasTools, tools are encoded in the prompt; Qwen Web cannot parse payload.tools
@@ -1579,7 +1629,6 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     ]
                 });
 
-                const signal = clientAbortSignal(res);
                 startSseHeartbeat(res);
 
                 let hasStreamedChunks = false;
@@ -1633,6 +1682,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                             tokenObj: attachmentTokenObj,
                             onReasoning: reasoningCallback,
                             freshChatMessage,
+                            prepareFreshChat,
                             // Tool routes need the whole answer for tool-call
                             // parsing: stream it through Node with an internal
                             // sink instead of one long page.evaluate.
@@ -1749,8 +1799,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             } else {
                 const qwenChatId = resolveQwenChatId(effectiveChatId);
-                const signal = clientAbortSignal(res);
-                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, signal, keepChat });
+                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, prepareFreshChat, signal, keepChat });
 
                 // Cleanup chat by configured policy (default all).
                 cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat });
