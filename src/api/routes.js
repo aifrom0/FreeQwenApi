@@ -1012,6 +1012,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
     // --- Routes -----------------------------------------------------------------
 
     router.post('/chat', async (req, res) => {
+        // Before the first await, so a stop during attachment upload is not lost.
+        const signal = clientAbortSignal(res);
         try {
             const { message, messages, model, chatId, parentId, stream, chatType, size, waitForCompletion } = req.body;
 
@@ -1032,16 +1034,6 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 return res.status(400).json({ error: 'Message not specified' });
             }
 
-            // A fresh-chat retry must resend the whole client-side transcript:
-            // the new Qwen chat has no memory of previous turns.
-            const freshChatMessage = Array.isArray(allMessages) && allMessages.length > 1
-                ? buildStatelessTranscript(allMessages)
-                : messageContent;
-            // No chatId means a brand-new Qwen chat with no server-side memory.
-            // Fold the whole client transcript into the first message.
-            if (!chatId && freshChatMessage !== messageContent) messageContent = freshChatMessage;
-
-            logInfo(`Received request: ${typeof messageContent === 'string' ? messageContent.substring(0, 50) + (messageContent.length > 50 ? '...' : '') : 'Composite message'}`);
             if (systemMessage) {
                 logInfo(`System message: ${systemMessage.substring(0, 50)}${systemMessage.length > 50 ? '...' : ''}`);
             }
@@ -1066,6 +1058,49 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 logDebug(`[model-resolve] ${JSON.stringify({ requested: resolvedModel.requested, mapped: mappedModel, reason: resolvedModel.reason, endpoint: '/api/chat' })}`);
             }
             logInfo(`Using model: ${mappedModel}`);
+
+            // Qwen takes attachments in messages[].files and only plain-text
+            // content, so upload them before any transcript is built.
+            const hasUserTurn = Array.isArray(messages) && messages.some(m => m?.role === 'user');
+            const turns = hasUserTurn ? cloneMessages(messages)
+                : Array.isArray(message) ? [{ role: 'user', content: [...message] }] : null;
+            let files = null;
+            let attachmentTokenObj = null;
+            let prepareFreshChat = null;
+            if (turns) {
+                // A continued chat only needs this turn; keep the untouched input
+                // so a retry that must switch chats can re-attach everything.
+                const originalTurns = chatId && turns.length > 1 ? cloneMessages(turns) : null;
+                const prepared = await prepareOpenAIImages(turns, { includeHistory: !chatId, signal });
+                if (prepared.aborted || signal.aborted) {
+                    logInfo('Client disconnected during attachment upload; nothing sent to Qwen');
+                    return res.end();
+                }
+                if (prepared.error) {
+                    return res.status(400).json({ error: { message: prepared.error, type: 'invalid_request_error' } });
+                }
+                if (prepared.files.length) {
+                    files = prepared.files;
+                    attachmentTokenObj = prepared.tokenObj;
+                    logInfo(`Prepared ${files.length} attachment(s) for Qwen`);
+                }
+                if (originalTurns) {
+                    prepareFreshChat = () => buildFreshChatInput(originalTurns, { tools: null, toolChoice: null, signal });
+                }
+                const current = parseOpenAIMessages(turns).messageContent;
+                if (current) messageContent = stringifyOpenAIContent(current);
+            }
+
+            // A fresh-chat retry must resend the whole client-side transcript:
+            // the new Qwen chat has no memory of previous turns.
+            const freshChatMessage = turns && turns.length > 1
+                ? buildStatelessTranscript(turns)
+                : messageContent;
+            // No chatId means a brand-new Qwen chat with no server-side memory.
+            // Fold the whole client transcript into the first message.
+            if (!chatId && freshChatMessage !== messageContent) messageContent = freshChatMessage;
+
+            logInfo(`Received request: ${typeof messageContent === 'string' ? messageContent.substring(0, 50) + (messageContent.length > 50 ? '...' : '') : 'Composite message'}`);
 
             // Streaming support for OpenWebUI
             if (stream) {
@@ -1123,7 +1158,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         mappedModel,
                         isMeta ? null : chatId,
                         isMeta ? null : parentId,
-                        null,
+                        files,
                         null,
                         null,
                         systemMessage,
@@ -1133,7 +1168,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         0,
                         streamingCallback,
                         {
-                            signal: clientAbortSignal(res),
+                            signal,
+                            tokenObj: attachmentTokenObj,
+                            prepareFreshChat,
                             ...reasoningOptions,
                             onReasoning: reasoningCallback,
                             freshChatMessage,
@@ -1211,10 +1248,12 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             }
 
-            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : chatId, isMeta ? null : parentId, null, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true, 0, null, {
+            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : chatId, isMeta ? null : parentId, files, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true, 0, null, {
                 ...reasoningOptionsFromEffort(req.body?.reasoning_effort),
                 freshChatMessage,
-                signal: clientAbortSignal(res)
+                prepareFreshChat,
+                tokenObj: attachmentTokenObj,
+                signal
             });
 
             if (result.choices && result.choices[0] && result.choices[0].message) {
