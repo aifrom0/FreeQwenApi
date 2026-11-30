@@ -280,18 +280,16 @@ export const MODEL_MAPPING = buildModelMapping();
  * error instead of silently sending a different model upstream.
  * @param {string} requestedModel - Requested model
  * @param {string} [defaultModel=DEFAULT_MODEL] - Default model when request omits model
- * @param {string[]|null} [availableModels=null] - Synced list; aliases must resolve inside it. Null reads AvailableModels.txt.
- *   IMPORTANT: an explicit EMPTY ARRAY is a deliberate opt-out of that file — it
- *   selects the static canonical table (MODEL_MAPPING) for a different model space
- *   (e.g. t2i/t2v media models such as qwen3-vl-plus, which the chat list omits).
- *   Known models still resolve; unknown models are still rejected (no silent fallback).
+ * @param {string[]|null} [availableModels=null] - Synced list; aliases must resolve inside it.
+ *   Null or empty reads AvailableModels.txt; the static table (MODEL_MAPPING) is
+ *   only used when that file is missing or empty too.
  * @returns {{model:string|null, reason:string, requested:string|null, mapped?:string}}
  */
 export function resolveRequestedModel(requestedModel, defaultModel = DEFAULT_MODEL, availableModels = null) {
     // When the caller supplies the synced model list it is the authority: an
     // alias is accepted only if its canonical target is actually available.
     // Without a list, keep the historical static-table behavior.
-    const effectiveList = Array.isArray(availableModels) ? availableModels : readSyncedModels();
+    const effectiveList = availableModels?.length ? availableModels : readSyncedModels();
     const hasList = Boolean(effectiveList && effectiveList.length > 0);
     const available = hasList ? new Set(effectiveList) : null;
 

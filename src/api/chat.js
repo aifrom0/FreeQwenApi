@@ -1964,12 +1964,8 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
     const messageContent = validated.content;
 
     if (!model || model.trim() === '') model = DEFAULT_MODEL;
-    // Media (t2i/t2v) live in a different model space: AvailableModels.txt is the
-    // CHAT list and has no vl model. An explicit [] selects the static canonical
-    // table; unknown models are still rejected (no silent fallback). t2t keeps
-    // the synced-file gate.
-    const modelGateList = (chatType === 't2i' || chatType === 't2v') ? [] : getAvailableModelsFromFile();
-    const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, modelGateList);
+    // Chat and media (t2i/t2v) alike may only use models from the synced list.
+    const resolvedModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile());
     if (!resolvedModel.model) {
         logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason })}`);
         return {

@@ -2,6 +2,8 @@
 
 > 🌐 **English** is the only documentation language.
 
+This page covers the **DashScope** provider: send `"provider": "dashscope"` with every request. Without it the request goes to Qwen Chat, which only accepts models from `src/AvailableModels.txt` (default `qwen3.7-plus`) and needs no API key.
+
 ## Getting DashScope777 API Key
 
 1. Register on Alibaba Cloud DashScope platform:
@@ -53,6 +55,7 @@ curl -X POST http://localhost:3264/api/images/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Beautiful sunset over mountains in anime style",
+    "provider": "dashscope",
     "model": "qwen-image-plus",
     "n": 1,
     "size": "1024x1024"
@@ -69,6 +72,7 @@ const openai = new OpenAI({
 });
 
 const response = await openai.images.generate({
+  provider: 'dashscope',
   model: 'qwen-image-plus',
   prompt: 'Space station orbiting Mars',
   n: 1,
@@ -85,7 +89,7 @@ console.log(response.data[0].url);
 4. Specify:
    - Base URL: `http://localhost:3264/api`
    - API Key: any (if authorization is disabled)
-   - Model: `qwen-image-plus`
+   - Model: `qwen3.7-plus` (Open WebUI cannot send `provider`, so this uses Qwen Chat)
 
 ## API Status Check
 

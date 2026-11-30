@@ -19,7 +19,7 @@ async function conversationExample() {
             messages: [
                 { role: 'user', content: 'Hello! Tell me about quantum physics in simple words.' }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
         });
 
         const assistantResponse1 = completion.choices[0].message.content;
@@ -34,7 +34,7 @@ async function conversationExample() {
                 { role: 'assistant', content: assistantResponse1 },
                 { role: 'user', content: 'And how is this related to the theory of relativity?' }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
         });
 
         const assistantResponse2 = completion.choices[0].message.content;
@@ -51,7 +51,7 @@ async function conversationExample() {
                 { role: 'assistant', content: assistantResponse2 },
                 { role: 'user', content: 'Thanks! Which of these scientists made the greatest contribution to the development of these theories?' }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
         });
 
         console.log('\nQwen:', completion.choices[0].message.content);

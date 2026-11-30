@@ -8,7 +8,7 @@ async function testChat() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: 'Name the capitals of France.',
-                model: 'qwen-max-latest'
+                model: 'qwen3.7-plus'
             })
         });
 
@@ -33,7 +33,7 @@ async function testImageGeneration() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: 'Beautiful sunset over calm ocean with orange and pink clouds',
-                model: 'qwen3-vl-plus',
+                model: 'qwen3.7-plus',
                 chatType: 't2i',
                 size: '16:9'
             })
@@ -61,7 +61,7 @@ async function testVideoGeneration() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: 'Quiet forest, sunbeams passing through trees',
-                model: 'qwen3-vl-plus',
+                model: 'qwen3.7-plus',
                 chatType: 't2v',
                 size: '16:9'
             })

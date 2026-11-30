@@ -14,7 +14,7 @@ async function axiosExample() {
                 { role: 'system', content: 'You are an expert in JavaScript programming.' },
                 { role: 'user', content: 'Explain how asynchronous functions work in JavaScript' }
             ],
-            model: 'qwen-max-latest'
+            model: 'qwen3.7-plus'
         });
 
         console.log('Response from API:\n');
@@ -34,7 +34,7 @@ async function axiosExample() {
 
         const followUpResponse = await axios.post('http://localhost:3264/api/chat', {
             message: 'Give an example of using async/await',
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             chatId: chatId
         });
 

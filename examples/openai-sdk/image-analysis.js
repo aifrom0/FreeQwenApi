@@ -32,7 +32,7 @@ async function analyzeImage() {
                     ]
                 }
             ],
-            model: 'qwen3-235b-a22b', // Using model with image support
+            model: 'qwen3.7-plus', // Using model with image support
         });
 
         console.log('Response from Qwen:\n');

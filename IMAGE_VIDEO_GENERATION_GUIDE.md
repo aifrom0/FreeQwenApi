@@ -41,7 +41,7 @@ Content-Type: application/json
 
 {
   "message": "Description of the image to generate",
-  "model": "qwen3-vl-plus",
+  "model": "qwen3.7-plus",
   "chatType": "t2i",
   "size": "16:9"
 }
@@ -52,7 +52,7 @@ Content-Type: application/json
 | Parameter | Required | Description | Example Values |
 | ---------- | -------- | ---------------------------------------- | --------------------------------------------- |
 | `message` | Yes | Text description of the image | `"Sunset over the ocean with purple clouds"` |
-| `model` | No | Model for generation (default qwen-max-latest) | `qwen-max-latest`, `qwen3-vl-plus` |
+| `model` | No | Model from `GET /api/models` (default `DEFAULT_MODEL`, `qwen3.7-plus`) | `qwen3.7-plus`, `qwen4-max` |
 | `chatType` | Yes | Must be `"t2i"` | `"t2i"` |
 | `size` | No | Aspect ratio | `"16:9"`, `"9:16"`, `"1:1"`, `"4:3"` |
 | `chatId` | No | ID of existing chat to continue context | UUID from previous response |
@@ -65,7 +65,7 @@ Content-Type: application/json
   "id": "response-uuid-here",
   "object": "chat.completion",
   "created": 1771318618,
-  "model": "qwen3-vl-plus",
+  "model": "qwen3.7-plus",
   "choices": [
     {
       "index": 0,
@@ -102,7 +102,7 @@ const response = await fetch("http://localhost:3264/api/chat", {
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
     message: "Beautiful landscape: mountains and lake at dawn",
-    model: "qwen3-vl-plus",
+    model: "qwen3.7-plus",
     chatType: "t2i",
     size: "16:9"
   }),
@@ -120,7 +120,7 @@ curl -X POST http://localhost:3264/api/chat \
   -H "Content-Type: application/json" \
   -d '{
     "message": "Futuristic city at night with neon lights",
-    "model": "qwen3-vl-plus",
+    "model": "qwen3.7-plus",
     "chatType": "t2i",
     "size": "16:9"
   }'
@@ -131,7 +131,7 @@ curl -X POST http://localhost:3264/api/chat \
 ```powershell
 $body = @{
     message = "Cute cat sitting on a bookshelf"
-    model = "qwen3-vl-plus"
+    model = "qwen3.7-plus"
     chatType = "t2i"
     size = "1:1"
 } | ConvertTo-Json
@@ -183,7 +183,7 @@ Content-Type: application/json
 
 {
   "message": "Description of the video to generate",
-  "model": "qwen3-vl-plus",
+  "model": "qwen3.7-plus",
   "chatType": "t2v",
   "size": "16:9"
 }
@@ -194,7 +194,7 @@ Content-Type: application/json
 | Parameter | Required | Description | Example Values |
 | ------------------- | -------- | ----------------------------------------------------- | --------------------------------------------- |
 | `message` | Yes | Text description of the video | `"Ocean waves on a sandy beach at sunset"` |
-| `model` | Yes | Model for generation | `qwen3-vl-plus`, `qwen-max-latest` |
+| `model` | No | Model from `GET /api/models` (default `DEFAULT_MODEL`, `qwen3.7-plus`) | `qwen3.7-plus`, `qwen4-max` |
 | `chatType` | Yes | Must be `"t2v"` | `"t2v"` |
 | `size` | No | Aspect ratio (default `"16:9"`) | `"16:9"`, `"9:16"`, `"1:1"`, `"4:3"` |
 | `waitForCompletion` | No | Server waits for task completion (default `true`) | `true` / `false` |
@@ -210,7 +210,7 @@ Content-Type: application/json
   "id": "task-uuid-here",
   "object": "chat.completion",
   "created": 1771318618,
-  "model": "qwen3-vl-plus",
+  "model": "qwen3.7-plus",
   "choices": [
     {
       "index": 0,
@@ -243,7 +243,7 @@ const response = await fetch("http://localhost:3264/api/chat", {
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
     message: "Calm ocean with gentle waves at sunset",
-    model: "qwen3-vl-plus",
+    model: "qwen3.7-plus",
     chatType: "t2v",
     size: "16:9"
   }),
@@ -267,7 +267,7 @@ const taskResponse = await fetch("http://localhost:3264/api/chat", {
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
     message: "Quiet forest, sunbeams passing through trees",
-    model: "qwen3-vl-plus",
+    model: "qwen3.7-plus",
     chatType: "t2v",
     size: "16:9",
     waitForCompletion: false
@@ -311,7 +311,7 @@ curl -X POST http://localhost:3264/api/chat \
   -H "Content-Type: application/json" \
   -d '{
     "message": "Bird flying over forest",
-    "model": "qwen3-vl-plus",
+    "model": "qwen3.7-plus",
     "chatType": "t2v",
     "size": "16:9"
   }'
@@ -325,7 +325,7 @@ TASK_ID=$(curl -s -X POST http://localhost:3264/api/chat \
   -H "Content-Type: application/json" \
   -d '{
     "message": "Ocean waves at sunset",
-    "model": "qwen3-vl-plus",
+    "model": "qwen3.7-plus",
     "chatType": "t2v",
     "size": "16:9",
     "waitForCompletion": false
@@ -364,7 +364,7 @@ done
 ### Image Generation
 
 1. **Detailed prompts** — specify style, colors, mood, and composition
-2. **Recommended models** — `qwen3-vl-plus` (fast, good quality), `qwen-max-latest`
+2. **Models** — only those listed in `src/AvailableModels.txt` (`GET /api/models`); the examples use `qwen3.7-plus`
 3. **Aspect ratios** — `"1:1"`, `"16:9"`, `"9:16"`, `"4:3"`, `"3:4"`
 4. **Client timeout** — minimum 60 seconds
 

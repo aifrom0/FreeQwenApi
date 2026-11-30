@@ -12,7 +12,7 @@ async function testServerSidePolling() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: 'Cinematic mountain landscape with flowing clouds',
-                model: 'qwen3-vl-plus',
+                model: 'qwen3.7-plus',
                 chatType: 't2v',
                 size: '16:9',
                 waitForCompletion: true
@@ -49,7 +49,7 @@ async function testClientSidePolling() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 message: 'Quiet forest, sunbeams passing through trees',
-                model: 'qwen3-vl-plus',
+                model: 'qwen3.7-plus',
                 chatType: 't2v',
                 size: '16:9',
                 waitForCompletion: false

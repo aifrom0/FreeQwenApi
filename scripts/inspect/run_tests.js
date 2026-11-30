@@ -7,7 +7,7 @@ const headers = { 'User-Agent': 'OpenWebUI-Test/1.0', 'Content-Type': 'applicati
 async function run() {
   try {
     console.log('POST 1: My name is Dima');
-    const r1 = await axios.post(base, { model: 'qwen-max-latest', messages: [{ role: 'user', content: 'My name is Dima' }] }, { headers, timeout: 120000 });
+    const r1 = await axios.post(base, { model: 'qwen3.7-plus', messages: [{ role: 'user', content: 'My name is Dima' }] }, { headers, timeout: 120000 });
     console.log('Response status 1:', r1.status);
     console.log(JSON.stringify(r1.data, null, 2));
     fs.writeFileSync('./tmp_response1.json', JSON.stringify(r1.data, null, 2), 'utf8');
@@ -15,7 +15,7 @@ async function run() {
     await new Promise(r => setTimeout(r, 500));
 
     console.log('\nPOST 2: What is my name?');
-    const r2 = await axios.post(base, { model: 'qwen-max-latest', messages: [{ role: 'user', content: 'What is my name?' }] }, { headers, timeout: 120000 });
+    const r2 = await axios.post(base, { model: 'qwen3.7-plus', messages: [{ role: 'user', content: 'What is my name?' }] }, { headers, timeout: 120000 });
     console.log('Response status 2:', r2.status);
     console.log(JSON.stringify(r2.data, null, 2));
     fs.writeFileSync('./tmp_response2.json', JSON.stringify(r2.data, null, 2), 'utf8');

@@ -23,7 +23,7 @@ async function systemMessageExample() {
                     content: 'Tell me about Mars and its features'
                 }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
         });
 
         console.log('Response from Qwen:\n');

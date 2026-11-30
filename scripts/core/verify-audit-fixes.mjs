@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { normalizeUsage } from '../../src/api/usage.js';
 import { resolveRequestedModel } from '../../src/api/modelMapping.js';
+import { CHAT_MEDIA_MODEL } from '../../src/config.js';
 import { executeApiRequestWithNodeStreaming } from '../../src/api/chat.js';
 import { attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
 import { classifySseChunkError, classifyJsonErrorBody, rateLimitMessage } from '../../src/api/upstreamErrors.js';
@@ -66,14 +67,15 @@ check('alias whose canonical model is in the synced list still resolves', () => 
     assert.equal(resolved.model, 'qwen3-vl-plus');
 });
 
-console.log('Media model space (G1 – explicit [] opts out of the chat list):');
-check('G1: qwen3-vl-plus resolves with an explicit empty list (media)', () => {
+console.log('Media models use the synced list too (G1):');
+check('G1: an empty list falls back to AvailableModels.txt, not the static table', () => {
     const resolved = resolveRequestedModel('qwen3-vl-plus', 'qwen3.7-plus', []);
-    assert.equal(resolved.model, 'qwen3-vl-plus');
+    assert.equal(resolved.model, null);
+    assert.equal(resolved.reason, 'alias-not-available');
 });
-check('G1: qwen-vl alias resolves to qwen3-vl-plus with an empty list', () => {
-    const resolved = resolveRequestedModel('qwen-vl', 'qwen3.7-plus', []);
-    assert.equal(resolved.model, 'qwen3-vl-plus');
+check('G1: the default media model is in the shipped synced list', () => {
+    const shipped = fs.readFileSync(new URL('../../src/AvailableModels.txt', import.meta.url), 'utf8').split(/\r?\n/).map(l => l.trim());
+    assert.ok(shipped.includes(CHAT_MEDIA_MODEL), `${CHAT_MEDIA_MODEL} is not synced`);
 });
 check('G1: unknown model with an empty list is unsupported (no silent fallback)', () => {
     const resolved = resolveRequestedModel('totally-unknown', 'qwen3.7-plus', []);

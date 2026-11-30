@@ -24,7 +24,7 @@
 - **Engine**: OpenAI Compatible
 - **Base URL**: `http://host.docker.internal:3264/api`
 - **API Key**: any (if authorization is disabled)
-- **Model**: `qwen-image-plus`
+- **Model**: `qwen3.7-plus` (generated via Qwen Chat)
 
 ### Step 3: Test Connection
 Click **Test Connection** - should show success.
@@ -44,29 +44,18 @@ Click **Test Connection** - should show success.
 
 ## 4. Available Chat Models
 
-The following models will be available in Open WebUI:
+Open WebUI shows the synced list from `src/AvailableModels.txt` (also `GET /api/models`). Run `npm run models:sync` to refresh it. At the time of writing:
 
-### Qwen 3.5 (new):
-- `qwen3.5-plus` - Flagship model
-- `qwen3.5-flash` - Fast lightweight
-- `qwen3.5-397b-a17b` - Largest MoE
-- `qwen3.5-122b-a10b` - Medium MoE
-- `qwen3.5-27b` - 27B parameters
-- `qwen3.5-35b-a3b` - 35B MoE
-
-### Qwen 3:
-- `qwen3-max` - Flagship
-- `qwen3-plus` - Medium
-- `qwen3-235b-a22b` - 235B parameters
-- `qwen3-30b-a3b` - 30B MoE
-
-### Coder:
-- `qwen3-coder-plus` - For programming
-- `qwen2.5-coder-32b-instruct` - 32B for code
-
-### Visual:
-- `qwen3-vl-plus` - For image analysis
-- `qvq-72b-preview-0310` - Visual understanding
+| Model | Capabilities reported by Qwen Chat |
+|-------|------------------------------------|
+| `qwen3.7-plus` | audio, documents, search, thinking, video, vision |
+| `qwen4-max` | audio, documents, search, thinking, video, vision |
+| `qwen3.8-max` | audio, documents, search, thinking, video, vision |
+| `qwen3.8-omni-flash` | audio, citations, documents, thinking, video, vision |
+| `qwen3.7-max` | documents, thinking |
+| `qwen3.5-omni-plus` | audio, citations, documents, video, vision |
+| `qwen3.6-plus` | not reported |
+| `qwen3.5-plus` | not reported |
 
 ## 5. Docker Setup
 
@@ -90,7 +79,7 @@ services:
 
 ### Chat Test:
 ```
-1. Select model: qwen3.5-flash
+1. Select model: qwen3.7-plus
 2. Message: "Hello! Tell me about yourself"
 3. Should receive response from Qwen
 ```
@@ -99,7 +88,7 @@ services:
 ```
 1. Go to Images section
 2. Prompt: "Beautiful sunset over mountains"
-3. Model: qwen-image-plus
+3. Model: qwen3.7-plus
 4. Click Generate
 5. Image should be generated
 ```
@@ -116,11 +105,11 @@ services:
 
 ### "Model not found"
 - Refresh model list in Open WebUI
-- Check that model exists in `AvaibleModels.txt`
+- Check that model exists in `src/AvailableModels.txt`
 
 ### Image Generation Not Working
 - Check: `GET http://localhost:3264/api/images/status`
-- Set `DASHSCOPE_API_KEY` if not configured
+- Make sure the Qwen Chat session is logged in (`DASHSCOPE_API_KEY` is only needed for `provider: "dashscope"`)
 
 ## 8. Open WebUI Commands
 

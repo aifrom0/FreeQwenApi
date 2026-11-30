@@ -191,7 +191,7 @@ curl http://localhost:3264/api/images/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Cyberpunk fox in neon Tokyo, sci-fi poster style",
-    "model": "qwen3-vl-plus",
+    "model": "qwen3.7-plus",
     "size": "16:9"
   }'
 ```
@@ -203,7 +203,7 @@ Example response:
   "created": 1770000000,
   "watermark": "t.me/forgetmeai",
   "provider": "qwen-chat",
-  "model": "qwen3-vl-plus",
+  "model": "qwen3.7-plus",
   "data": [
     { "url": "https://cdn.qwenlm.ai/.../image.png", "revised_prompt": "..." }
   ]
@@ -217,6 +217,8 @@ Supported `size` formats for Qwen Chat:
 - `1:1`
 - `4:3`
 - You can also pass OpenAI-style `1024x1024`, `1792x1024`, `1024x1792` — they will be converted to aspect ratio.
+
+Only models listed in `src/AvailableModels.txt` are accepted by Qwen Chat (see `GET /api/models`).
 
 Legacy DashScope mode is still available:
 
@@ -239,7 +241,7 @@ curl http://localhost:3264/api/videos/generations \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Camera slowly approaches futuristic city at night, cinematic, 5 seconds",
-    "model": "qwen3-vl-plus",
+    "model": "qwen3.7-plus",
     "size": "16:9",
     "wait": true
   }'
@@ -350,8 +352,8 @@ Open the browser (CDP port 9222) and log in to Qwen Chat once; the observer keep
 
 - **General use / agents**: `qwen3.7-max`
 - **Faster and lighter**: `qwen3.7-plus`
-- **Coding**: `qwen3-coder-plus`
-- **Images/videos via Qwen Chat**: `qwen3-vl-plus`
+- **Coding**: `qwen3.7-max` (no dedicated coder model is currently synced)
+- **Images/videos via Qwen Chat**: `qwen3.7-plus` (default, override with `CHAT_MEDIA_MODEL`)
 - **Open WebUI default**: `qwen3.7-max`
 
 ## Useful commands

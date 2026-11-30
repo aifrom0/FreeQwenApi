@@ -60,6 +60,9 @@ export const PORT = Number(process.env.PORT) || 3264;
 // operator explicitly opts into LAN exposure with HOST=0.0.0.0.
 export const HOST = process.env.HOST || '127.0.0.1';
 export const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'qwen3.7-plus';
+// Model used by /api/images and /api/videos when the request omits one. Like any
+// chat model it must be listed in src/AvailableModels.txt.
+export const CHAT_MEDIA_MODEL = process.env.CHAT_MEDIA_MODEL || 'qwen3.7-plus';
 export const ALLOW_UNSCOPED_SESSION_CHAT_RESTORE = toBoolean(process.env.ALLOW_UNSCOPED_SESSION_CHAT_RESTORE);
 // Qwen chat history cleanup mode for proxy-created Qwen chats.
 //   all / 1 / true     (default) - delete chats created by this proxy after response;

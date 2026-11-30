@@ -7,7 +7,7 @@ import { resolveRequestedModel } from './modelMapping.js';
 import { getStsToken, uploadFileToQwen, prepareOpenAIImages } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
-import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS } from '../config.js';
+import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS } from '../config.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -2434,8 +2434,6 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
     // IMAGE/VIDEO GENERATION ENDPOINTS QWEN CHAT / DASHSCOPE
     // ============================================
 
-    const CHAT_MEDIA_MODEL = 'qwen3-vl-plus';
-
     function normalizeQwenAspectRatio(size, fallback = '16:9') {
         if (!size) return fallback;
         const value = String(size).trim();
@@ -2544,10 +2542,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }));
             }
 
-            // Media models are a separate space from the chat list (which has no
-            // vl entry). [] selects the static canonical table; unknown models
-            // still get a clean 400 instead of a silent fallback.
-            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, []);
+            // Same synced list as chat: a model Qwen no longer serves gets a
+            // clean 400 here instead of failing upstream.
+            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model || CHAT_MEDIA_MODEL, reason: resolvedModel.reason, endpoint: req.path })}`);
                 return res.status(400).json({ error: { message: `Model "${model || CHAT_MEDIA_MODEL}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
@@ -2604,10 +2601,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 return res.status(400).json({ error: 'Parameter "prompt" is required' });
             }
 
-            // Media models are a separate space from the chat list (which has no
-            // vl entry). [] selects the static canonical table; unknown models
-            // still get a clean 400 instead of a silent fallback.
-            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, []);
+            // Same synced list as chat: a model Qwen no longer serves gets a
+            // clean 400 here instead of failing upstream.
+            const resolvedModel = resolveRequestedModel(model || CHAT_MEDIA_MODEL, DEFAULT_MODEL, getAvailableModelsFromFile());
             if (!resolvedModel.model) {
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model || CHAT_MEDIA_MODEL, reason: resolvedModel.reason, endpoint: req.path })}`);
                 return res.status(400).json({ error: { message: `Model "${model || CHAT_MEDIA_MODEL}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });

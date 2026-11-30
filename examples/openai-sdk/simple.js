@@ -16,7 +16,7 @@ async function simpleRequest() {
             messages: [
                 { role: 'user', content: 'Write 5 interesting facts about the ocean' }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
         });
 
         console.log('Response from Qwen:\n');

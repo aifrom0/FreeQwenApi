@@ -22,7 +22,7 @@ async function testStreaming() {
                         content: 'Hello, my name is Dima'
                     }
                 ],
-                model: 'qwen-max-latest',
+                model: 'qwen3.7-plus',
                 stream: true
             },
             {
@@ -83,7 +83,7 @@ async function testStreaming() {
                         content: 'What is my name?'
                     }
                 ],
-                model: 'qwen-max-latest',
+                model: 'qwen3.7-plus',
                 stream: true
             },
             {

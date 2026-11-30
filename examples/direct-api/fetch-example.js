@@ -12,7 +12,7 @@ async function directApiRequest() {
             },
             body: JSON.stringify({
                 message: 'Explain in simple words, what is artificial intelligence',
-                model: 'qwen-max-latest'
+                model: 'qwen3.7-plus'
             })
         });
 

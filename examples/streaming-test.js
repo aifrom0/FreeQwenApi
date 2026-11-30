@@ -15,7 +15,7 @@ async function testStreaming() {
         },
         body: JSON.stringify({
             message: 'Tell a short story about the sea (5-7 sentences)',
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             stream: true
         })
     });

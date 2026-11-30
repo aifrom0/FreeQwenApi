@@ -31,7 +31,7 @@ async function streamChat(userMessage) {
                         content: userMessage
                     }
                 ],
-                model: 'qwen-max-latest',
+                model: 'qwen3.7-plus',
                 stream: true
             },
             {

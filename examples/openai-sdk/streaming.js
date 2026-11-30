@@ -17,7 +17,7 @@ async function streamFromQwen() {
             messages: [
                 { role: 'user', content: 'Write a short story about a space adventure' }
             ],
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             stream: true,
         });
 

@@ -17,7 +17,7 @@ async function openaiCompatibilityExample() {
         console.log('1. Standard request in OpenAI format...');
 
         const completion = await openai.chat.completions.create({
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             messages: [
                 { role: 'system', content: 'You are a helpful assistant who gives clear and concise answers.' },
                 { role: 'user', content: 'What is artificial intelligence?' }
@@ -33,7 +33,7 @@ async function openaiCompatibilityExample() {
 
         console.log('Response (streaming mode):');
         const stream = await openai.chat.completions.create({
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             messages: [
                 { role: 'system', content: 'You are a helpful assistant who answers briefly.' },
                 { role: 'user', content: 'List 5 of the most popular programming languages' }
@@ -53,7 +53,7 @@ async function openaiCompatibilityExample() {
         console.log('\n3. Response structure in OpenAI format:');
 
         const responseDemo = await openai.chat.completions.create({
-            model: 'qwen-max-latest',
+            model: 'qwen3.7-plus',
             messages: [{ role: 'user', content: 'Hello!' }],
         });
 
