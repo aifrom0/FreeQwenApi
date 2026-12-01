@@ -73,6 +73,17 @@ export function isVisibleBox(box) {
     return !!(box && Number(box.width) > 1 && Number(box.height) > 1);
 }
 
+// qwen-web2api (extension/bridge.js captchaSignal): a captcha element/frame
+// must be at least 40x24 - 0x0 leftovers, tiny badges and hidden SDK
+// containers are never a user-solvable challenge.
+export const CAPTCHA_MIN_BOX = { width: 40, height: 24 };
+
+export function isCaptchaVisibleBox(box) {
+    return !!(box
+        && Number(box.width) >= CAPTCHA_MIN_BOX.width
+        && Number(box.height) >= CAPTCHA_MIN_BOX.height);
+}
+
 /**
  * Qwen's WAF shows a slider captcha (`nc_1_nocaptcha`) or redirects to
  * `_____tmd_____/report`; the login/verification stage also uses a
@@ -107,6 +118,9 @@ export function isCaptchaChallengeBodyText(text = '') {
     if (/\b(?:captcha|verification)\s+(?:required|challenge|failed|expired)\b/i.test(body)) return 'verification';
     if (/\bsecurity check\b|\bunusual traffic\b/i.test(body)) return 'verification';
     if (/\bslider\s+(?:verification|challenge)\b/i.test(body)) return 'slider';
+    // Explicit challenge phrases ported from qwen-web2api CAPTCHA_TEXT_RX.
+    if (/\bslide\s+to\s+verify\b|\bdrag\s+the\s+slider\b/i.test(body)) return 'slider';
+    if (/\bare\s+you\s+(?:a\s+)?robot\b/i.test(body)) return 'verification';
     if (/请(?:完成|进行|通过|拖动|滑动)[^。\n]{0,20}(?:验证|滑块|captcha)|向右滑动|按住滑块|拖动滑块|滑块验证/i.test(body)) return 'slider';
     return null;
 }
@@ -142,10 +156,66 @@ export function advanceCaptchaSignalDebounce(state = {}, signal = null, required
     return { signal, count, stable: count + 1 >= need };
 }
 
+/**
+ * A WAF rejection is a silent, non-interactive answer to a blocked request:
+ * `FAIL_SYS_*` / `RGV587` codes and a `_____tmd_____/punish` redirect (usually
+ * inside `data.url`). No captcha is rendered in the tab, so this must NEVER
+ * become a desktop popup or a `verification:true` error (gotcha #52) - it
+ * gets a bounded silent retry instead. A live /report challenge or explicit
+ * verification text is a real challenge, not a rejection.
+ */
+export function isWafRejectionResponse(response = {}) {
+    if (!response) return false;
+    if (response.captcha === true || response.verification === true) return false;
+    const text = [response.errorBody, response.html, response.error, response.statusText]
+        .filter(part => typeof part === 'string' && part)
+        .join('\n');
+    if (!text) return false;
+    // A live challenge pointer wins over the rejection markers.
+    if (/_____tmd_____\/report/i.test(text)) return false;
+    if (isCaptchaChallengeBodyText(text)) return false;
+    if (/FAIL_SYS_[A-Z0-9_]+/i.test(text)) return true;
+    // No trailing \b: the code appears as `RGV587_ERROR::SM::...`.
+    if (/RGV587/i.test(text)) return true;
+    if (/_____tmd_____\/punish/i.test(text)) return true;
+    // The redirect may only exist as a structured data.url (raw text checks
+    // above already ran on it, this is the belt-and-braces path).
+    try {
+        const parsed = typeof response.errorBody === 'string' ? JSON.parse(response.errorBody) : null;
+        const url = String(parsed?.data?.url || '');
+        if (url && isStaleWafPunishFrameUrl(url)) return true;
+    } catch { /* not JSON - nothing more to inspect */ }
+    return false;
+}
+
+/** Bounded silent retry for WAF rejections (mirrors shouldRetryNetworkError). */
+export function shouldRetryWafRejection(response, retryCount, maxRetryCount = 3) {
+    return isWafRejectionResponse(response) && Number(retryCount) < Number(maxRetryCount);
+}
+
+/**
+ * Desktop captcha popups are cooldown-gated (qwen-web2api
+ * captcha_notify_cooldown_sec): a burst of detections must not spam
+ * MessageBoxes. `lastNotifiedAt <= 0` means "never notified"; a cooldown
+ * <= 0 disables throttling. Returns true when the popup must be suppressed.
+ */
+export function isCaptchaNotifyThrottled(lastNotifiedAt = 0, now = Date.now(), cooldownMs = 120_000) {
+    const last = Number(lastNotifiedAt);
+    const cooldown = Number(cooldownMs);
+    if (!Number.isFinite(last) || last <= 0) return false;
+    if (!Number.isFinite(cooldown) || cooldown <= 0) return false;
+    const at = Number(now);
+    if (!Number.isFinite(at)) return false;
+    return at - last < cooldown;
+}
+
 /** Recognize captcha surfaced as an upstream response instead of a page state. */
 export function isCaptchaResponse(response = {}) {
     if (!response) return false;
     if (response.captcha === true || response.verification === true) return true;
+    // A silent WAF rejection body (FAIL_SYS_*/punish) is not a challenge the
+    // user can solve - it must not produce a popup or a verification flag.
+    if (isWafRejectionResponse(response)) return false;
     return Boolean(detectCaptchaSignal({
         html: response.errorBody || response.html || '',
         text: response.error || '',

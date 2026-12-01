@@ -23,9 +23,11 @@ import {
 } from './authRecovery.js';
 import {
     CAPTCHA_NOTICE, detectCaptchaSignal, isCaptchaResponse, isChatInProgress,
-    isProtocolTimeoutError, isNodeStreamTimeout, isVisibleBox, isRetryableNetworkError,
+    isProtocolTimeoutError, isNodeStreamTimeout, isRetryableNetworkError,
     shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
-    isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText
+    isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText,
+    isWafRejectionResponse, shouldRetryWafRejection, isCaptchaVisibleBox,
+    isCaptchaNotifyThrottled
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -35,7 +37,7 @@ import {
     PAGE_TIMEOUT, RETRY_DELAY, PAGE_POOL_SIZE, USER_AGENT, NODE_STREAM_TIMEOUT_MS,
     DEFAULT_MODEL, MAX_RETRY_COUNT,
     TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL,
-    CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS
+    CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_NOTIFY_COOLDOWN_MS
 } from '../config.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -61,13 +63,36 @@ function withTimeout(promise, ms, fallback = null) {
     ]);
 }
 
-function notifyCaptcha(signal = 'verification') {
-    logWarn(`Captcha requires user action (${signal})`);
+let lastCaptchaNotifyAt = 0;
+
+// Desktop popups are cooldown-gated (CAPTCHA_NOTIFY_COOLDOWN_MS): a burst of
+// detections must not spam MessageBoxes. Every detection is still logged with
+// its source; only the popup is suppressed inside the cooldown window
+// (qwen-web2api notify_captcha semantics).
+function notifyCaptcha(signal = 'verification', source = 'unknown') {
+    const now = Date.now();
+    logWarn(`[captcha] requires user action (${signal}) source=${source}`);
+    if (isCaptchaNotifyThrottled(lastCaptchaNotifyAt, now, CAPTCHA_NOTIFY_COOLDOWN_MS)) {
+        logWarn(`[captcha] desktop notification suppressed by cooldown (${CAPTCHA_NOTIFY_COOLDOWN_MS}ms) source=${source}`);
+        return;
+    }
+    lastCaptchaNotifyAt = now;
     try {
         sendDesktopNotification('FreeQwenApi - captcha needs solving', CAPTCHA_NOTICE);
     } catch (e) {
         logWarn(`Could not send desktop notification: ${e.message}`);
     }
+}
+
+// WAF rejection bodies embed x5secdata query tokens: strip them before the
+// excerpt reaches the log.
+function wafRejectionExcerpt(response = {}) {
+    const raw = String(response?.errorBody || response?.error || response?.statusText || '');
+    return raw
+        .replace(/https?:\/\/[^\s"'\\]+/g, (url) => `${url.split('?')[0]}?…`)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
 }
 
 // Qwen keeps a 0x0 `baxia-dialog-content` iframe (_____tmd_____/punish) in the
@@ -92,7 +117,7 @@ async function isVisibleFrame(frame, { requirePositive = false } = {}) {
         ]);
         if (box === timedOut) return !requirePositive;
         if (!box) return false; // 0x0 / hidden - stale WAF dialog
-        return isVisibleBox(box);
+        return isCaptchaVisibleBox(box);
     } catch {
         return !requirePositive; // cannot inspect it - only trust positive proof for /punish
     }
@@ -133,12 +158,13 @@ async function readCaptchaSignal(page) {
     if (fromTitle) return fromTitle;
 
     // Markers like `nc_1_nocaptcha` are id/class names, never innerText. Query
-    // *visible* elements so preloaded/hidden captcha SDK containers don't fire.
-    // Keep attributes and body text separate: attributes use the broad detector,
-    // body text needs explicit challenge instructions (chat titles legitimately
-    // contain words like "Baxia Slider Captcha Solver").
+    // *visible* elements and require a captcha-sized box (>= 40x24, ported
+    // from qwen-web2api bridge.js) so preloaded/hidden SDK containers and tiny
+    // badges don't fire. Challenge text is read ONLY from visible dialog/modal
+    // nodes: the page body legitimately contains chat titles mentioning
+    // captcha ("Baxia Slider Captcha Solver").
     let attrsText = '';
-    let bodyText = '';
+    let dialogText = '';
     try {
         const dom = await withTimeout(page.evaluate(() => {
             const attrsOut = [];
@@ -148,24 +174,44 @@ async function readCaptchaSignal(page) {
                     return r.width > 1 && r.height > 1;
                 } catch { return false; }
             };
+            // qwen-web2api bridge.js captchaSignal(): captcha elements must be
+            // at least 40x24 or they are not a user-solvable challenge.
+            const captchaSized = (el) => {
+                try {
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 40 && r.height >= 24;
+                } catch { return false; }
+            };
             const marker = /captcha|baxia|nc_1_|_____tmd_____|slider|安全验证|滑块|拖动滑块|向右滑动|按住滑块/i;
             for (const el of document.querySelectorAll('iframe,div,span,section')) {
-                if (!visible(el)) continue;
+                if (!captchaSized(el)) continue;
                 const attrs = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute('src') || '']
                     .filter(Boolean).join(' ');
                 if (marker.test(attrs)) attrsOut.push(attrs.slice(0, 300));
             }
-            // Body text only counts on a sparse page (a real challenge screen).
-            const body = (document.body?.innerText || '').trim();
-            return { attrs: attrsOut.join('\n'), body: body.length < 600 ? body : '' };
-        }), 1500, { attrs: '', body: '' });
+            // Challenge text lives only in dialogs/modals (qwen-web2api), never
+            // in the whole (short) page body.
+            const dialogOut = [];
+            for (const el of document.querySelectorAll('[role="dialog"], [class*="modal" i]')) {
+                if (!visible(el)) continue;
+                const t = String(el.innerText || '').replace(/\s+/g, ' ').trim();
+                if (t) dialogOut.push(t.slice(0, 300));
+            }
+            return { attrs: attrsOut.join('\n'), dialogs: dialogOut.join('\n') };
+        }), 1500, { attrs: '', dialogs: '' });
         attrsText = dom?.attrs || '';
-        bodyText = dom?.body || '';
+        dialogText = dom?.dialogs || '';
     } catch { /* page may be navigating */ }
     const fromDom = detectCaptchaSignal({ text: attrsText });
     if (fromDom) return fromDom;
-    const fromBody = isCaptchaChallengeBodyText(bodyText);
-    if (fromBody) return fromBody;
+    // Dialog/modal text is checked ONLY with the strict helper: a visible
+    // history/search dialog can contain chat titles like "Baxia Slider Captcha
+    // Solver", and the broad detector would match bare `captcha`/`baxia`
+    // (gotcha #47). The broad detector stays on URL/title/attributes/HTML.
+    // Real challenge phrases ("slide to verify", "are you a robot") are
+    // covered by the strict helper.
+    const fromDialog = isCaptchaChallengeBodyText(dialogText);
+    if (fromDialog) return fromDialog;
 
     // Finally inspect *visible* iframe documents (cross-origin is fine via CDP).
     for (const frame of visibleFrames) {
@@ -206,7 +252,7 @@ function startCaptchaWatcher(page, onDetected) {
             if (!debounce.stable) return;
             stopped = true;
             if (timer) clearInterval(timer);
-            notifyCaptcha(debounce.signal);
+            notifyCaptcha(debounce.signal, 'watcher');
             if (typeof onDetected === 'function') {
                 try {
                     onDetected(debounce.signal);
@@ -1795,12 +1841,25 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
         if (input.error) return { error: `Retry on a new chat failed: ${input.error}`, status: 502, chatId };
         return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, input.options);
     };
+    // Silent WAF rejection: the body carries FAIL_SYS_*/RGV587/
+    // _____tmd_____/punish but no captcha is visible in the tab. Never pop up,
+    // never claim verification (gotcha #52) - retry bounded on a fresh chat
+    // and return a plain error once the budget is spent.
+    if (isWafRejectionResponse(response)) {
+        if (shouldRetryWafRejection(response, retryCount, MAX_RETRY_COUNT)) {
+            logWarn(`[waf-rejection] ${wafRejectionExcerpt(response)} - retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
+            return retryOnFreshChat();
+        }
+        logError(`[waf-rejection] retries exhausted (${retryCount}/${MAX_RETRY_COUNT}) ${wafRejectionExcerpt(response)}`);
+        return { error: 'Qwen rejected the request at the WAF layer (no captcha was shown). Please retry shortly.', chatId };
+    }
+
     if (response.captcha || isCaptchaResponse(response)) {
         if (response.captcha && response.retryable && retryCount < MAX_RETRY_COUNT) {
             logInfo('Captcha solved; retrying request on a fresh chat');
             return retryOnFreshChat();
         }
-        if (!response.captcha) notifyCaptcha('response-body');
+        if (!response.captcha) notifyCaptcha('response-body', 'handle-api-error');
         return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
     }
 
@@ -1993,7 +2052,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
         // signal on a second poll so a transient frame cannot stall this request.
         const preflightSignal = await readStableCaptchaSignal(page);
         if (preflightSignal) {
-            notifyCaptcha(preflightSignal);
+            notifyCaptcha(preflightSignal, 'preflight');
             const notify = typeof options.onCaptcha === 'function' ? options.onCaptcha : onChunk;
             if (typeof notify === 'function') notify(CAPTCHA_NOTICE);
             const cleared = await waitForCaptchaClear(page);
@@ -2405,14 +2464,41 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
 
         // WAF/captcha answers carry no `code`/`success:false`: e.g.
         // { ret:["FAIL_SYS_USER_VALIDATE..."], data:{ url:"..._____tmd_____/punish" } }
-        // or an HTML challenge served with HTTP 200. Wait for the user, then
-        // retry creation on a fresh attempt (finding #4).
-        const bodyObj = result.data && typeof result.data === 'object' ? result.data : null;
+        // or an HTML challenge served with HTTP 200 (finding #4).
         const errorText = String(result.errorBody || result.error || '');
-        const wafFailure = Array.isArray(bodyObj?.ret) && /FAIL_SYS_USER_VALIDATE/i.test(String(bodyObj.ret[0] || ''));
-        const punishUrl = /_____tmd_____|baxia|captcha/i.test(String(bodyObj?.data?.url || ''));
-        if (wafFailure || punishUrl || isCaptchaResponse({ ...result, errorBody: errorText })) {
-            notifyCaptcha('create-chat');
+
+        // Silent WAF rejection (gotcha #52): a punish URL in the body does NOT
+        // mean a captcha is on screen. Only notify/wait when a stable VISIBLE
+        // captcha signal exists; otherwise retry silently, bounded.
+        if (isWafRejectionResponse({ ...result, errorBody: errorText })) {
+            const visibleSignal = await readStableCaptchaSignal(page);
+            if (visibleSignal) {
+                notifyCaptcha(visibleSignal, 'create-chat');
+                const cleared = await waitForCaptchaClear(page);
+                if (cleared && retryCount < MAX_RETRY_COUNT) {
+                    logWarn(`Captcha solved during chat creation; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
+                    await delay(RETRY_DELAY);
+                    releasePage();
+                    return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+                }
+                if (!cleared) logWarn('Captcha not solved before timeout during chat creation');
+                releasePage();
+                return { error: CAPTCHA_NOTICE, captcha: true, verification: true };
+            }
+            logWarn(`[waf-rejection] chat creation rejected (attempt ${retryCount + 1}/${MAX_RETRY_COUNT}) ${wafRejectionExcerpt({ errorBody: errorText })}`);
+            if (retryCount < MAX_RETRY_COUNT) {
+                await delay(RETRY_DELAY);
+                releasePage();
+                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+            }
+            releasePage();
+            return { error: 'Qwen rejected chat creation at the WAF layer (no captcha was shown). Please retry shortly.' };
+        }
+
+        // Real challenge delivered as the response body (HTML verification
+        // page, /report pointer): wait for the user, then retry (finding #4).
+        if (isCaptchaResponse({ ...result, errorBody: errorText })) {
+            notifyCaptcha('create-chat', 'create-chat');
             const cleared = await waitForCaptchaClear(page);
             if (cleared && retryCount < MAX_RETRY_COUNT) {
                 logWarn(`Captcha solved during chat creation; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);

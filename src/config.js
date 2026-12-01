@@ -42,6 +42,10 @@ export const TASK_POLL_INTERVAL = Number(process.env.TASK_POLL_INTERVAL) || 2_00
 // this long for the user to solve the slider before giving up on the request.
 export const CAPTCHA_POLL_INTERVAL_MS = Number(process.env.CAPTCHA_POLL_INTERVAL_MS) || 1_000;
 export const CAPTCHA_WAIT_TIMEOUT_MS = Number(process.env.CAPTCHA_WAIT_TIMEOUT_MS) || 300_000;
+// Desktop popup cooldown for captcha alerts (qwen-web2api
+// captcha_notify_cooldown_sec): every detection is still logged with its
+// source, but duplicate popups inside this window are suppressed.
+export const CAPTCHA_NOTIFY_COOLDOWN_MS = Number(process.env.CAPTCHA_NOTIFY_COOLDOWN_MS) || 120_000;
 
 // --- Paths (relative to project root) --------------------------------------
 export const SESSION_DIR = process.env.SESSION_DIR || 'session';

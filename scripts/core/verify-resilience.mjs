@@ -18,7 +18,11 @@ import {
     chatIdSurvivesCleanup,
     isStaleWafPunishFrameUrl,
     advanceCaptchaSignalDebounce,
-    isCaptchaChallengeBodyText
+    isCaptchaChallengeBodyText,
+    isWafRejectionResponse,
+    shouldRetryWafRejection,
+    isCaptchaVisibleBox,
+    isCaptchaNotifyThrottled
 } from '../../src/api/resilience.js';
 import { notificationCommand } from '../../src/utils/notify.js';
 
@@ -110,6 +114,11 @@ check('security check is a challenge', () => {
 check('Chinese slider instruction is a challenge', () => {
     assert.equal(isCaptchaChallengeBodyText('请完成安全验证后继续'), 'slider');
 });
+check('qwen-web2api dialog phrases are challenges', () => {
+    assert.equal(isCaptchaChallengeBodyText('Slide to verify'), 'slider');
+    assert.equal(isCaptchaChallengeBodyText('Drag the slider to continue'), 'slider');
+    assert.equal(isCaptchaChallengeBodyText('Are you a robot?'), 'verification');
+});
 
 console.log('Stale WAF /punish iframe filtering:');
 const stalePunishUrl = 'https://chat.qwen.ai//api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc';
@@ -127,6 +136,78 @@ check('ordinary URLs and empty input are not stale punish frames', () => {
 });
 check('generic detector still matches /punish, so the filter is required', () => {
     assert.equal(detectCaptchaSignal({ url: stalePunishUrl }), 'slider');
+});
+
+console.log('WAF rejection bodies are NOT captchas (gotcha #52):');
+// Exact shape of the four false desktop alerts from logs/combined.log
+// 2026-11-30 23:55:34 / 23:55:47 / 23:56:03 / 23:56:19.
+const wafRejectionBody = '{"ret":["FAIL_SYS_USER_VALIDATE","RGV587_ERROR::SM::boom"],"data":{"url":"https://chat.qwen.ai:443//api/v2/chat/completions/_____tmd_____/punish?x5secdata=abc&x5step=2&action=captcha&pureCaptcha="}}';
+check('logged WAF body is recognized as a WAF rejection', () => {
+    assert.equal(isWafRejectionResponse({ errorBody: wafRejectionBody }), true);
+});
+check('logged WAF body is NOT a captcha response (no popup, no verification flag)', () => {
+    assert.equal(isCaptchaResponse({ errorBody: wafRejectionBody }), false);
+});
+check('FAIL_SYS_* code alone is a WAF rejection', () => {
+    assert.equal(isWafRejectionResponse({ errorBody: '{"ret":["FAIL_SYS_TOKEN_INVALID"]}' }), true);
+});
+check('RGV587 code alone is a WAF rejection', () => {
+    assert.equal(isWafRejectionResponse({ errorBody: 'RGV587_ERROR::SM::retry later' }), true);
+});
+check('punish redirect inside data.url counts as a WAF rejection', () => {
+    assert.equal(isWafRejectionResponse({ errorBody: '{"data":{"url":"https://chat.qwen.ai/_____tmd_____/punish?a=1"}}' }), true);
+});
+check('live /report challenge is NOT a WAF rejection and stays a captcha', () => {
+    const report = { errorBody: '<html><a href="/_____tmd_____/report?x=1">challenge</a></html>' };
+    assert.equal(isWafRejectionResponse(report), false);
+    assert.equal(isCaptchaResponse(report), true);
+});
+check('plain verification text is NOT a WAF rejection and stays a captcha', () => {
+    const challenge = { errorBody: 'Please verify you are human to continue' };
+    assert.equal(isWafRejectionResponse(challenge), false);
+    assert.equal(isCaptchaResponse(challenge), true);
+});
+check('explicit captcha/verification flags win over a WAF-shaped body', () => {
+    assert.equal(isWafRejectionResponse({ captcha: true, errorBody: wafRejectionBody }), false);
+    assert.equal(isCaptchaResponse({ captcha: true, errorBody: wafRejectionBody }), true);
+    assert.equal(isCaptchaResponse({ verification: true, errorBody: wafRejectionBody }), true);
+});
+check('WAF rejection retries are bounded by MAX_RETRY_COUNT', () => {
+    assert.equal(shouldRetryWafRejection({ errorBody: wafRejectionBody }, 0, 3), true);
+    assert.equal(shouldRetryWafRejection({ errorBody: wafRejectionBody }, 2, 3), true);
+    assert.equal(shouldRetryWafRejection({ errorBody: wafRejectionBody }, 3, 3), false);
+});
+check('non-WAF responses are never retried by the WAF helper', () => {
+    assert.equal(shouldRetryWafRejection({ error: 'TypeError: network error' }, 0, 3), false);
+    assert.equal(shouldRetryWafRejection({ captcha: true, errorBody: wafRejectionBody }, 0, 3), false);
+});
+
+console.log('Captcha box size threshold (qwen-web2api 40x24):');
+check('tiny, zero and missing boxes are not captcha boxes', () => {
+    assert.equal(isCaptchaVisibleBox(null), false);
+    assert.equal(isCaptchaVisibleBox({ width: 0, height: 0 }), false);
+    assert.equal(isCaptchaVisibleBox({ width: 39, height: 24 }), false);
+    assert.equal(isCaptchaVisibleBox({ width: 40, height: 23 }), false);
+});
+check('captcha-sized boxes pass the threshold', () => {
+    assert.equal(isCaptchaVisibleBox({ width: 40, height: 24 }), true);
+    assert.equal(isCaptchaVisibleBox({ width: 320, height: 180 }), true);
+});
+
+console.log('Captcha notification cooldown:');
+check('the first notification is never throttled', () => {
+    assert.equal(isCaptchaNotifyThrottled(0, 1_000_000, 120_000), false);
+    assert.equal(isCaptchaNotifyThrottled(null, 1_000_000, 120_000), false);
+});
+check('a second popup inside the cooldown window is suppressed', () => {
+    assert.equal(isCaptchaNotifyThrottled(1_000_000, 1_060_000, 120_000), true);
+});
+check('the window ends exactly at the cooldown boundary', () => {
+    assert.equal(isCaptchaNotifyThrottled(1_000_000, 1_119_999, 120_000), true);
+    assert.equal(isCaptchaNotifyThrottled(1_000_000, 1_120_000, 120_000), false);
+});
+check('cooldown <= 0 disables throttling', () => {
+    assert.equal(isCaptchaNotifyThrottled(1_000_000, 1_000_001, 0), false);
 });
 
 console.log('Captcha signal debounce:');
@@ -345,7 +426,7 @@ check('G3: isMeta -> chatId survives regardless of mode', () => {
     assert.equal(chatIdSurvivesCleanup(successResult, { deleteFailed: true, isMeta: true }), true);
 });
 
-const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5 + 4 + 5 + 7;
+const TOTAL = 7 + 8 + 2 + 3 + 2 + 5 + 1 + 3 + 6 + 5 + 4 + 5 + 7 + 17;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);
