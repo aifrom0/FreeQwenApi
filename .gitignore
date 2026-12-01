@@ -34,4 +34,5 @@ src/Authorization.txt
 # Planning scratch files
 .opencode/
 *.xml
-*.patch
+*patch*
+*.diff

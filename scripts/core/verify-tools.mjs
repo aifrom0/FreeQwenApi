@@ -12,7 +12,8 @@ import {
     toolNames,
     shouldRetryToolCall,
     forcedToolName,
-    enforceToolChoice
+    enforceToolChoice,
+    isToolChoiceViolation
 } from '../../src/api/toolCalls.js';
 
 let checks = 0;
@@ -860,7 +861,14 @@ check('tool_choice: auto/required leave calls untouched', () => {
     }
 });
 
-const TOTAL = 4 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
+check('tool_choice: survivors are re-indexed from 0 and violations are recognisable', () => {
+    const r = enforceToolChoice([callOf('search_files'), { ...callOf('get_weather'), index: 1 }], forcedChoice);
+    assert.deepEqual(r.calls.map(c => c.index), [0]);
+    assert.equal(isToolChoiceViolation(r.dropped[0]), true);
+    assert.equal(isToolChoiceViolation('mid-sentence tool_call block ignored'), false);
+});
+
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

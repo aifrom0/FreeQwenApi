@@ -215,5 +215,26 @@ await checkAsync('an aborted request uploads nothing', async () => {
     });
 });
 
+await checkAsync('an answered turn (agent loop) survives an expired image even when nothing else uploads', async () => {
+    await withImageServer(async () => {
+        const messages = [
+            { role: 'user', content: [text('look'), img('https://example.com/missing.png')] },
+            { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+            { role: 'tool', tool_call_id: 'c1', content: 'ok' }
+        ];
+        const result = await prepareOpenAIImages(messages, { tokenObj: { id: 'acc', token: 't' } });
+        assert.equal(result.error, null);
+        assert.equal(result.files.length, 0);
+        assert.match(JSON.stringify(messages[0].content), /image upload failed/);
+    });
+});
+
+check('a bare message array (the /api/chat "message" field) is read as one user turn', () => {
+    const turns = [{ role: 'user', content: [text('look'), img('https://example.com/a.png')] }];
+    const { currentParts, currentMessage } = collectImageParts(turns);
+    assert.equal(currentParts.length, 1);
+    assert.equal(currentMessage, turns[0]);
+});
+
 console.log(`checks: ${checks}`);
 console.log('PASS');

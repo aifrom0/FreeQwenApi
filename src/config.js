@@ -46,6 +46,22 @@ export const CAPTCHA_WAIT_TIMEOUT_MS = Number(process.env.CAPTCHA_WAIT_TIMEOUT_M
 // captcha_notify_cooldown_sec): every detection is still logged with its
 // source, but duplicate popups inside this window are suppressed.
 export const CAPTCHA_NOTIFY_COOLDOWN_MS = Number(process.env.CAPTCHA_NOTIFY_COOLDOWN_MS) || 120_000;
+// Non-stream clients get no captcha notice at all and usually time out long before
+// CAPTCHA_WAIT_TIMEOUT_MS: they wait at most this long (stream clients keep the long wait).
+export const CAPTCHA_WAIT_NONSTREAM_MS = Number(process.env.CAPTCHA_WAIT_NONSTREAM_MS) || 90_000;
+
+// --- UX safeguards ----------------------------------------------------------
+// Max characters of the single prompt sent to Qwen (history + tool schemas + system).
+// 0 = off (only the [prompt-size] log line). Above the limit the proxy answers 400
+// `context_length_exceeded` immediately so clients can compact instead of waiting
+// for an opaque upstream failure.
+export const MAX_PROMPT_CHARS = Number(process.env.MAX_PROMPT_CHARS) || 0;
+// Soft tool-call nudge = a SECOND full generation. bare = only when the model emitted tool-call
+// JSON after prose (likely a real call); all = also mid-sentence fences (old behaviour); off = never.
+export const TOOL_SOFT_NUDGE = (process.env.TOOL_SOFT_NUDGE || 'bare').trim().toLowerCase();
+// Opt-in: map an unsupported model name on /chat/completions to DEFAULT_MODEL (with a warning)
+// instead of a 400. Useful for clients that send title/summary requests with their own model name.
+export const FALLBACK_UNKNOWN_MODEL = toBoolean(process.env.FALLBACK_UNKNOWN_MODEL);
 
 // --- Paths (relative to project root) --------------------------------------
 export const SESSION_DIR = process.env.SESSION_DIR || 'session';

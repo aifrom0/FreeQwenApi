@@ -403,9 +403,10 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
     // Every attachment of a NEW turn must reach Qwen, otherwise it answers as if
     // the file never existed. History failures only leave a placeholder (an old
     // 404 image must not freeze the conversation), and so does a turn that was
-    // already answered (agent tool loop) while something else still uploads.
+    // already answered: an agent tool loop resends it on every step, and a URL that
+    // expired meanwhile must not end the loop.
     const answered = messages.slice(messages.indexOf(currentMessage) + 1).some(m => m?.role === 'assistant');
-    if (currentTurnErrors.length && (!answered || !files.length)) {
+    if (currentTurnErrors.length && !answered) {
         const error = `Attachment upload failed (${currentTurnErrors.length} of ${currentTurnCount}): ${currentTurnErrors.join('; ')}`;
         return { files: [], error, tokenObj: resolvedTokenObj };
     }

@@ -71,16 +71,29 @@ app.use((err, req, res, next) => {
 process.on('SIGINT', handleShutdown);
 process.on('SIGTERM', handleShutdown);
 process.on('SIGHUP', handleShutdown);
+// A stray exception/rejection must not silently end the proxy with exit code 0
+// (every in-flight stream drops and nothing restarts it). Rejections are only
+// logged; a real uncaught exception is fatal and exits non-zero so a
+// supervisor (docker restart policy, pm2, systemd) can bring the proxy back.
+let shuttingDown = false;
+process.on('unhandledRejection', (reason) => {
+    logError('Unhandled promise rejection (proxy keeps running)', reason instanceof Error ? reason : new Error(String(reason)));
+});
 process.on('uncaughtException', async (error) => {
-    logError('Unhandled exception', error);
-    await handleShutdown();
+    logError('Unhandled exception (fatal)', error);
+    await handleShutdown(1);
 });
 
-async function handleShutdown() {
+// Signal handlers pass the signal name as first argument: only a number is an exit code.
+async function handleShutdown(codeOrSignal) {
+    const exitCode = typeof codeOrSignal === 'number' ? codeOrSignal : 0;
+    if (shuttingDown) process.exit(exitCode || 1); // second Ctrl+C / error while closing: leave now
+    shuttingDown = true;
     logInfo('\nShutdown signal received. Closing browser...');
-    await shutdownBrowser();
+    // A hung browser disconnect must not keep a dying process alive.
+    await Promise.race([shutdownBrowser(), new Promise(resolve => setTimeout(resolve, 5000))]);
     logInfo('Shutting down.');
-    process.exit(0);
+    process.exit(exitCode);
 }
 
 async function startServer() {
@@ -118,7 +131,7 @@ async function startServer() {
     }
 
     try {
-        app.listen(port, host, () => {
+        const server = app.listen(port, host, () => {
             const displayHost = host === '0.0.0.0' ? 'localhost' : host;
             logInfo(`Server started on ${host}:${port}`);
             logInfo(`API available at: http://${displayHost}:${port}/api`);
@@ -132,6 +145,17 @@ async function startServer() {
 
             getApiKeys();
             getAvailableModelsFromFile();
+        });
+        // listen() failures (EADDRINUSE, EACCES) arrive as an 'error' event, not as
+        // an exception, so the surrounding try/catch never saw them.
+        server.on('error', async (err) => {
+            if (err.code === 'EADDRINUSE') {
+                logError(`Port ${port} is already in use. The server may already be running.`);
+            } else {
+                logError('HTTP server error', err);
+            }
+            await shutdownBrowser();
+            process.exit(1);
         });
     } catch (err) {
         if (err.code === 'EADDRINUSE') {

@@ -15,7 +15,8 @@ import {
     createNativeToolCallAccumulator, collectNativeCall, flushNativeToolCalls,
     parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall,
     enforceToolChoice,
-    forcedToolName
+    forcedToolName,
+    softNudgeAllowed
 } from './toolCalls.js';
 import {
     isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage,
@@ -37,7 +38,8 @@ import {
     PAGE_TIMEOUT, RETRY_DELAY, PAGE_POOL_SIZE, USER_AGENT, NODE_STREAM_TIMEOUT_MS,
     DEFAULT_MODEL, MAX_RETRY_COUNT,
     TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL,
-    CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_NOTIFY_COOLDOWN_MS
+    CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_NOTIFY_COOLDOWN_MS,
+    CAPTCHA_WAIT_NONSTREAM_MS, TOOL_SOFT_NUDGE
 } from '../config.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -284,10 +286,23 @@ async function readStableCaptchaSignal(page) {
     return state.stable ? state.signal : null;
 }
 
-async function waitForCaptchaClear(page, timeoutMs = CAPTCHA_WAIT_TIMEOUT_MS) {
+// Stream clients receive the captcha notice chunk and can keep waiting. Non-stream
+// clients get nothing until the very end and usually time out long before the
+// full wait, so they wait less (CAPTCHA_WAIT_NONSTREAM_MS).
+function captchaWaitMs(options = {}) {
+    return typeof options.onCaptcha === 'function'
+        ? CAPTCHA_WAIT_TIMEOUT_MS
+        : Math.min(CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_WAIT_NONSTREAM_MS);
+}
+
+async function waitForCaptchaClear(page, timeoutMs = CAPTCHA_WAIT_TIMEOUT_MS, abortSignal = null) {
     logInfo(`Waiting for captcha to be solved (max ${Math.round(timeoutMs / 1000)}s)`);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+        if (abortSignal?.aborted) {
+            logInfo('Client disconnected while waiting for captcha; giving up the wait');
+            return false;
+        }
         const signal = await readCaptchaSignal(page);
         if (!signal) {
             logInfo('Captcha cleared; resuming request');
@@ -1767,7 +1782,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
     if (outcome.type === 'captcha') {
         // Let the abandoned evaluate settle before the page goes back to the pool.
         await Promise.race([rawPromise.catch(() => {}), delay(10_000)]);
-        const cleared = await waitForCaptchaClear(page);
+        const cleared = await waitForCaptchaClear(page, captchaWaitMs(options), options.signal);
         return {
             success: false,
             captcha: true,
@@ -2055,9 +2070,16 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             notifyCaptcha(preflightSignal, 'preflight');
             const notify = typeof options.onCaptcha === 'function' ? options.onCaptcha : onChunk;
             if (typeof notify === 'function') notify(CAPTCHA_NOTICE);
-            const cleared = await waitForCaptchaClear(page);
-            if (!cleared) return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
-            await page.reload({ waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
+            const cleared = await waitForCaptchaClear(page, captchaWaitMs(options), options.signal);
+            if (!cleared) {
+                if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
+                return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
+            }
+            // A borrowed tab is the user's own Qwen tab (often an open chat): reloading it
+            // would drop what they were typing. Only reload tabs the proxy owns.
+            if (!pagePool.borrowed.has(page)) {
+                await page.reload({ waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
+            }
         } else if (process.stdin.isTTY && await checkVerification(page)) {
             // Interactive mode only: a human may be mid-login on this tab.
             await page.reload({ waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
@@ -2109,7 +2131,10 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
         if (response.success && !response.isTask && allowedToolNames && !options._toolRetryDone) {
             const first = finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams, toolChoice);
             const retryDecision = shouldRetryToolCall({ merged: first.merged, dropped: first.textDropped, toolChoice });
-            if (canNudgeRetry && retryDecision && !options.signal?.aborted) {
+            // A soft nudge is a whole second generation: policy TOOL_SOFT_NUDGE decides if it is worth it.
+            const softSkipped = retryDecision === 'soft' && !softNudgeAllowed(TOOL_SOFT_NUDGE, first.textDropped);
+            if (softSkipped) logInfo(`[nudge] soft nudge skipped (TOOL_SOFT_NUDGE=${TOOL_SOFT_NUDGE}): ${first.textDropped.join('; ')}`);
+            if (canNudgeRetry && retryDecision && !softSkipped && !options.signal?.aborted) {
                 const names = forcedToolName(toolChoice) || Array.from(allowedToolNames).join(', ');
                 const isSoft = retryDecision === 'soft';
                 let nudge;
@@ -2131,10 +2156,12 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                 const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, files, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools);
                 logWarn(`Tool call missing/broken; retrying once with ${isSoft ? 'soft' : 'hard'} nudge. dropped=${first.textDropped.join('; ') || 'none'}`);
                 options = { ...options, _toolRetryDone: true };
+                const nudgeStartedAt = Date.now();
                 // Always suppress reasoning on nudge retry — the first attempt already streamed it.
                 const retryStreamReasoning = null;
                 const retryResponse = await executeApiRequest(page, apiUrl, retryPayload, authToken, streamChunk, retryStreamReasoning, apiOptions);
                 if (retryResponse?.data) retryResponse.data._toolRetryDone = true;
+                logInfo(`[nudge] ${isSoft ? 'soft' : 'hard'} retry took ${Date.now() - nudgeStartedAt}ms (extra generation)`);
                 // Parse the retry — otherwise its tool call stays as text.
                 const retryResult = finalizeToolCallsInResponse(retryResponse, allowedToolNames, requiredToolParams, toolChoice);
 

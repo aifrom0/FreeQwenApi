@@ -1257,6 +1257,13 @@ export function forcedToolName(toolChoice) {
     return typeof name === 'string' && name.trim() ? name.trim() : null;
 }
 
+const TOOL_CHOICE_VIOLATION = 'tool_choice requires';
+
+/** True for a dropped-call message produced by enforceToolChoice(). */
+export function isToolChoiceViolation(message) {
+    return String(message || '').includes(TOOL_CHOICE_VIOLATION);
+}
+
 /** When tool_choice forces one function, reject every call to any other tool. */
 export function enforceToolChoice(calls, toolChoice) {
     const forced = forcedToolName(toolChoice);
@@ -1267,9 +1274,10 @@ export function enforceToolChoice(calls, toolChoice) {
     for (const call of calls || []) {
         const name = call?.function?.name || '';
         if (normalizeToolName(name) === wanted) kept.push(call);
-        else dropped.push(`tool "${name}" rejected: tool_choice requires "${forced}"`);
+        else dropped.push(`tool "${name}" rejected: ${TOOL_CHOICE_VIOLATION} "${forced}"`);
     }
-    return { calls: kept, dropped };
+    // Calls keep their position among the survivors, not among the rejected ones.
+    return { calls: kept.map((call, index) => ({ ...call, index })), dropped };
 }
 
 /**
@@ -1316,4 +1324,18 @@ export function shouldRetryToolCall({ merged = [], dropped = [], toolChoice = nu
         if (hasSoftDrop) return 'soft';
     }
     return false;
+}
+/**
+ * Policy for the NEUTRAL ("soft") nudge retry. A soft nudge costs a whole second
+ * generation, so it is only worth it when the model most likely meant a real call:
+ *   all  - every soft drop (mid-sentence fence, bare JSON after prose)
+ *   bare - only `bare-json-after-prose` (tool-call-shaped JSON on its own line)   [default]
+ *   off  - never
+ * Hard nudges (broken block, missing param, tool_choice required) are not affected.
+ */
+export function softNudgeAllowed(mode = 'bare', dropped = []) {
+    const m = String(mode || 'bare').trim().toLowerCase();
+    if (['all', 'on', 'true', '1'].includes(m)) return true;
+    if (['off', 'none', 'false', '0'].includes(m)) return false;
+    return (Array.isArray(dropped) ? dropped : []).some(d => String(d).startsWith('bare-json-after-prose'));
 }

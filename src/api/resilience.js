@@ -224,7 +224,27 @@ export function isCaptchaResponse(response = {}) {
 }
 
 /** HTTP status to return to an OpenAI client when sendMessage/createChat fails. */
+// Deliberately narrow: "too long" / "exceeds maximum" alone also appear in unrelated errors
+// (navigation timeouts, file names, retry budgets) that a client cannot fix by compacting.
+const CONTEXT_OVERFLOW_RE = /range of input length|input length|context[ _]length|maximum context|context window|(?:input|prompt|context|conversation)\b.{0,20}\btoo (?:long|large)|\btoo (?:long|large)\b.{0,20}\b(?:input|prompt|context)|token limit|exceeds? (?:the )?max(?:imum)? (?:input|prompt|context|token)/i;
+
+/**
+ * Upstream rejected the prompt because it is too large. The client can fix this by
+ * compacting, so it must see a 400 `context_length_exceeded`, not a generic 500.
+ * Quota (429), auth (401) and explicit quotaLimited results are never overflow.
+ */
+export function isContextOverflowError(result = {}) {
+    if (!result || result.quotaLimited) return false;
+    const status = Number(result.status);
+    if (status === 401 || status === 429) return false;
+    const text = [result.error, result.details, result.errorBody]
+        .filter(part => typeof part === 'string' && part)
+        .join(' ');
+    return text ? CONTEXT_OVERFLOW_RE.test(text) : false;
+}
+
 export function errorResponseStatus(result = {}) {
+    if (isContextOverflowError(result)) return 400;
     const status = Number(result?.status);
     return Number.isFinite(status) && status >= 400 ? status : 500;
 }
@@ -232,7 +252,13 @@ export function errorResponseStatus(result = {}) {
 /** OpenAI error.type for an upstream failure result (used by both SSE and JSON paths). */
 export function errorTypeForResult(result = {}) {
     if (result?.quotaLimited || errorResponseStatus(result) === 429) return 'rate_limit_error';
+    if (isContextOverflowError(result)) return 'invalid_request_error';
     return 'server_error';
+}
+
+/** OpenAI error.code for an upstream failure result (null when there is no specific code). */
+export function errorCodeForResult(result = {}) {
+    return isContextOverflowError(result) ? 'context_length_exceeded' : null;
 }
 
 /** Build the HTTP status and JSON error body for non-streaming chat endpoints. */
@@ -244,6 +270,7 @@ export function nonStreamErrorBody(result = {}) {
             error: {
                 message: result?.error || 'Request failed',
                 type: errorTypeForResult(result),
+                ...(errorCodeForResult(result) ? { code: errorCodeForResult(result) } : {}),
                 ...(status !== 500 ? { status } : {})
             }
         }
