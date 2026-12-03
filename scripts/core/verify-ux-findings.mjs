@@ -7,9 +7,12 @@ import {
     errorResponseStatus,
     errorTypeForResult,
     errorCodeForResult,
-    nonStreamErrorBody
+    nonStreamErrorBody,
+    retryWouldDuplicateOutput,
+    abortSignalPromise,
+    forwardAbortToBrowserFetch
 } from '../../src/api/resilience.js';
-import { softNudgeAllowed } from '../../src/api/toolCalls.js';
+import { softNudgeAllowed, toolChoiceRequiresCall, describeMissingToolCall } from '../../src/api/toolCalls.js';
 
 let checks = 0;
 function check(name, fn) {
@@ -87,7 +90,143 @@ check('routes.js has no dead /v1/chat/completions handler (router.use strips /v1
     assert.equal(/router\.post\('\/chat\/completions'/.test(src), true);
 });
 
-const TOTAL = 6 + 8 + 1;
+async function checkAsync(name, fn) {
+    await fn();
+    checks++;
+    console.log(`  ok - ${name}`);
+}
+const readSrc = rel => fs.readFileSync(new URL(`../../src/api/${rel}`, import.meta.url), 'utf8');
+
+console.log('Mandatory tool_choice (#58):');
+check('required and a named function demand a call; auto/none/unset/nameless object do not', () => {
+    assert.equal(toolChoiceRequiresCall('required'), true);
+    assert.equal(toolChoiceRequiresCall({ type: 'function', function: { name: 'read_file' } }), true);
+    assert.equal(toolChoiceRequiresCall({ name: 'read_file' }), true);
+    for (const choice of ['auto', 'none', undefined, null, {}, { type: 'function' }]) {
+        assert.equal(toolChoiceRequiresCall(choice), false, JSON.stringify(choice));
+    }
+});
+check('describeMissingToolCall: dropped calls, forced name, required', () => {
+    assert.equal(describeMissingToolCall(['a', 'b'], 'required'), 'Invalid tool call: a; b');
+    assert.match(describeMissingToolCall([], { type: 'function', function: { name: 'read_file' } }), /forces "read_file".*text only/);
+    assert.match(describeMissingToolCall([], 'required'), /"required".*text only/);
+});
+check('routes.js enforces it on BOTH the stream and the non-stream path (wiring)', () => {
+    const src = readSrc('routes.js');
+    assert.equal((src.match(/toolChoiceRequiresCall\(tool_choice\)/g) || []).length, 2);
+    assert.equal((src.match(/describeMissingToolCall\(/g) || []).length, 2);
+});
+
+console.log('No retry once content was delivered (#59):');
+check('retryWouldDuplicateOutput is true only when real content reached the client', () => {
+    assert.equal(retryWouldDuplicateOutput({ hasStreamedChunks: true }), true);
+    for (const response of [{ hasStreamedChunks: false }, { hasStreamedReasoning: true }, {}, null, undefined]) {
+        assert.equal(retryWouldDuplicateOutput(response), false, JSON.stringify(response));
+    }
+});
+check('the WAF branch checks it BEFORE scheduling a retry (wiring)', () => {
+    const src = readSrc('chat.js');
+    const start = src.indexOf('if (isWafRejectionResponse(response)) {');
+    const block = src.slice(start, start + 1400);
+    assert.ok(start > 0);
+    assert.ok(block.indexOf('retryWouldDuplicateOutput(response)') > -1);
+    assert.ok(block.indexOf('retryWouldDuplicateOutput(response)') < block.indexOf('shouldRetryWafRejection('));
+});
+check('retryOnFreshChat carries the same guard for every other branch (wiring)', () => {
+    const src = readSrc('chat.js');
+    const start = src.indexOf('const retryOnFreshChat = async () => {');
+    assert.ok(start > 0);
+    assert.ok(src.slice(start, start + 700).includes('retryWouldDuplicateOutput(response)'));
+});
+
+console.log('Stop reaches the browser fetch (#60):');
+const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+function fakePage(registry, { fail = false } = {}) {
+    const calls = [];
+    return {
+        calls,
+        async evaluate(fn, arg) {
+            calls.push(arg);
+            if (fail) throw new Error('Target closed');
+            const previous = globalThis.window;
+            globalThis.window = { __proxyAborts: registry };
+            try { return await fn(arg); } finally { globalThis.window = previous; }
+        }
+    };
+}
+await checkAsync('abort aborts only the in-page controller with that id', async () => {
+    const hits = [];
+    const registry = { 'pf-1': { abort: () => hits.push('pf-1') }, 'pf-2': { abort: () => hits.push('pf-2') } };
+    const page = fakePage(registry);
+    const ac = new AbortController();
+    forwardAbortToBrowserFetch(page, 'pf-1', ac.signal);
+    await tick();
+    assert.deepEqual(hits, []);
+    ac.abort();
+    await tick();
+    assert.deepEqual(hits, ['pf-1']);
+    assert.deepEqual(page.calls, ['pf-1']);
+});
+await checkAsync('an already-aborted signal fires immediately', async () => {
+    let hit = 0;
+    const ac = new AbortController();
+    ac.abort();
+    forwardAbortToBrowserFetch(fakePage({ x: { abort: () => hit++ } }), 'x', ac.signal);
+    await tick();
+    assert.equal(hit, 1);
+});
+await checkAsync('dispose() detaches: a later abort does nothing', async () => {
+    let hit = 0;
+    const page = fakePage({ x: { abort: () => hit++ } });
+    const ac = new AbortController();
+    const dispose = forwardAbortToBrowserFetch(page, 'x', ac.signal);
+    dispose();
+    ac.abort();
+    await tick();
+    assert.equal(hit, 0);
+    assert.equal(page.calls.length, 0);
+});
+await checkAsync('a finished fetch (id already removed) and a dead page are harmless', async () => {
+    const ac1 = new AbortController();
+    forwardAbortToBrowserFetch(fakePage({}), 'gone', ac1.signal);
+    ac1.abort();
+    const ac2 = new AbortController();
+    forwardAbortToBrowserFetch(fakePage({}, { fail: true }), 'x', ac2.signal);
+    ac2.abort();
+    await tick(); // an unhandled rejection would crash the process here
+});
+await checkAsync('missing page / id / signal is a no-op', async () => {
+    const page = fakePage({});
+    forwardAbortToBrowserFetch(page, null, new AbortController().signal)();
+    forwardAbortToBrowserFetch(page, 'x', null)();
+    forwardAbortToBrowserFetch(null, 'x', new AbortController().signal)();
+    await tick();
+    assert.equal(page.calls.length, 0);
+});
+await checkAsync('abortSignalPromise resolves on abort, never without a signal, and can be disposed', async () => {
+    const ac = new AbortController();
+    const p = abortSignalPromise(ac.signal);
+    let fired = false;
+    p.promise.then(() => { fired = true; });
+    await tick();
+    assert.equal(fired, false);
+    ac.abort();
+    await tick();
+    assert.equal(fired, true);
+    const none = abortSignalPromise(null);
+    assert.equal(await Promise.race([none.promise.then(() => 'resolved'), new Promise(r => setTimeout(() => r('pending'), 20))]), 'pending');
+    const done = abortSignalPromise((() => { const c = new AbortController(); c.abort(); return c.signal; })());
+    assert.equal(await Promise.race([done.promise.then(() => 'resolved'), new Promise(r => setTimeout(() => r('pending'), 20))]), 'resolved');
+});
+check('the in-page fetch gets the signal, the registry is cleaned, and the race returns on Stop (wiring)', () => {
+    const src = readSrc('chat.js');
+    assert.ok(src.includes('signal: abortCtl.signal'));
+    assert.ok(src.includes('delete window.__proxyAborts[data.abortId]'));
+    assert.ok(src.includes("clientAbort.promise.then(() => ({ type: 'aborted' }))"));
+    assert.ok(src.includes('forwardAbortToBrowserFetch(page, abortId, options.signal)'));
+});
+
+const TOTAL = 6 + 8 + 1 + 3 + 3 + 7;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

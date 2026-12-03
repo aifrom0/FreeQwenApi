@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation } from './toolCalls.js';
+import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -1794,11 +1794,14 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
 
                     if (result.error) {
                         writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, `Error: ${result.error}`, hasStreamedChunks || Boolean(result.quotaLimited), errorTypeForResult(result), errorCodeForResult(result));
-                    } else if (captureToolCalls && _captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation))) {
-                        // Tool-call blocks were broken/rejected even after retry and no prose remains,
-                        // or a forced tool_choice was not honoured (prose does not satisfy it).
+                    } else if (captureToolCalls && (toolChoiceRequiresCall(tool_choice)
+                        || (_captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation))))) {
+                        // The success path above returned, so no valid tool call survived the retry:
+                        //  - tool_choice "required"/named demands a call and prose does not satisfy it
+                        //    (an agent that gets text here stops without doing the work);
+                        //  - or tool-call blocks were broken/rejected and no prose remains.
                         // Never dump raw ```tool_call fences to the client as finish_reason:"stop".
-                        writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, `Invalid tool call: ${_captureDropped.join('; ')}`, hasStreamedChunks);
+                        writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, describeMissingToolCall(_captureDropped, tool_choice), hasStreamedChunks);
                     } else if (!hasStreamedChunks && result.choices && result.choices[0] && result.choices[0].message && result.choices[0].message.content) {
                         // Qwen returned JSON/normal response instead of SSE - send final as single chunk
                         // When captureToolCalls is active, use cleanText (fence blocks stripped)
@@ -1889,13 +1892,15 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         { keepChat, isMeta }
                     ));
                 }
-                if (dropped.length > 0) {
-                    logWarn(`Tool calls dropped with no usable calls: ${dropped.join('; ')}`);
-                    if ((!toolCleanText || dropped.some(isToolChoiceViolation)) && Array.isArray(combinedTools) && combinedTools.length > 0 && tool_choice !== 'none') {
-                        return res.status(502).json({
-                            error: { message: `Invalid tool call: ${dropped.join('; ')}`, type: 'server_error' }
-                        });
-                    }
+                if (dropped.length > 0) logWarn(`Tool calls dropped with no usable calls: ${dropped.join('; ')}`);
+                const toolCallEnforced = Array.isArray(combinedTools) && combinedTools.length > 0 && tool_choice !== 'none';
+                if (toolCallEnforced && (toolChoiceRequiresCall(tool_choice)
+                    || (dropped.length > 0 && (!toolCleanText || dropped.some(isToolChoiceViolation))))) {
+                    // No valid call survived (the success path above returned). A required/named
+                    // tool_choice is not satisfied by prose: report it instead of a fake "stop".
+                    return res.status(502).json({
+                        error: { message: describeMissingToolCall(dropped, tool_choice), type: 'server_error' }
+                    });
                 }
 
                 const finalContent = (Array.isArray(combinedTools) && combinedTools.length > 0 && tool_choice !== 'none' && toolCleanText)

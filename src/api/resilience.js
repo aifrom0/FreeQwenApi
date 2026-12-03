@@ -307,3 +307,55 @@ export function chatIdSurvivesCleanup(result, { autoDeleteAll = false, deleteFai
     const shouldDelete = Boolean(autoDeleteAll) || (Boolean(deleteFailed) && failed);
     return !shouldDelete;
 }
+
+/**
+ * A retry on a fresh chat streams a SECOND, different answer. When the client already
+ * received real answer text from this attempt it cannot be taken back, so retrying would
+ * glue the new answer onto the old one. (Collect-only requests reset hasStreamedChunks to
+ * false in executeApiRequest: the client saw nothing there, so they stay retryable.)
+ */
+export function retryWouldDuplicateOutput(response) {
+    return Boolean(response) && response.hasStreamedChunks === true;
+}
+
+/** Promise that resolves when `signal` aborts (never, without a signal); dispose() detaches. */
+export function abortSignalPromise(signal) {
+    if (!signal) return { promise: new Promise(() => {}), dispose() {} };
+    if (signal.aborted) return { promise: Promise.resolve(), dispose() {} };
+    let onAbort;
+    const promise = new Promise(resolve => {
+        onAbort = () => resolve();
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return { promise, dispose: () => signal.removeEventListener('abort', onAbort) };
+}
+
+/**
+ * Forward a client Stop into the completion fetch running INSIDE the Qwen tab.
+ * The in-page code registers its AbortController in window.__proxyAborts[abortId];
+ * without this the fetch keeps running (and Qwen keeps generating) after the client left.
+ * Returns dispose(): call it once the in-page fetch has settled.
+ */
+export function forwardAbortToBrowserFetch(page, abortId, signal) {
+    if (!page || !abortId || !signal) return () => {};
+    let active = true;
+    const fire = () => {
+        if (!active) return;
+        (async () => {
+            try {
+                await page.evaluate((id) => {
+                    const registry = window.__proxyAborts;
+                    const controller = registry && registry[id];
+                    if (controller) controller.abort();
+                    return Boolean(controller);
+                }, abortId);
+            } catch { /* page or frame is gone: nothing left to cancel */ }
+        })();
+    };
+    if (signal.aborted) fire();
+    else signal.addEventListener('abort', fire, { once: true });
+    return () => {
+        active = false;
+        signal.removeEventListener('abort', fire);
+    };
+}

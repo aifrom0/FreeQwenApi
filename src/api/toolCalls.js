@@ -1339,3 +1339,22 @@ export function softNudgeAllowed(mode = 'bare', dropped = []) {
     if (['off', 'none', 'false', '0'].includes(m)) return false;
     return (Array.isArray(dropped) ? dropped : []).some(d => String(d).startsWith('bare-json-after-prose'));
 }
+
+/**
+ * True when the client DEMANDS a tool call this turn: tool_choice "required" or a named
+ * function (the same shapes shouldRetryToolCall() treats as mandatory). Plain prose never
+ * satisfies it, so a turn that still has no valid call after the nudge retry is an error.
+ */
+export function toolChoiceRequiresCall(toolChoice) {
+    if (toolChoice === 'required') return true;
+    return Boolean(forcedToolName(toolChoice));
+}
+
+/** Client-facing message for "no valid tool call survived" (dropped calls, or none at all). */
+export function describeMissingToolCall(dropped = [], toolChoice = null) {
+    if (Array.isArray(dropped) && dropped.length > 0) return `Invalid tool call: ${dropped.join('; ')}`;
+    const forced = forcedToolName(toolChoice);
+    return forced
+        ? `No tool call: tool_choice forces "${forced}" but the model answered with text only`
+        : 'No tool call: tool_choice is "required" but the model answered with text only';
+}

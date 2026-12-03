@@ -28,7 +28,7 @@ import {
     shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
     isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText,
     isWafRejectionResponse, shouldRetryWafRejection, isCaptchaVisibleBox,
-    isCaptchaNotifyThrottled
+    isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -1402,15 +1402,29 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
         logWarn(`Node-streaming unavailable (${streamedResponse.error || 'unknown error'}), falling back to browser fetch.`);
     }
 
-    const requestBody = { apiUrl, payload, token, headers: baxiaHeaders || null, allowedToolNames };
+    // Lets a client Stop reach the fetch running inside the tab (forwardAbortToBrowserFetch).
+    const abortId = options.signal ? `pf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` : null;
+    const requestBody = { apiUrl, payload, token, headers: baxiaHeaders || null, allowedToolNames, abortId };
 
     logDebug(`Using token: ${token ? 'Session token' : 'No token'}`);
     logDebug(`API URL: ${apiUrl}`);
 
+    if (options.signal?.aborted) {
+        captchaWatcher.stop();
+        return { success: false, error: 'Client disconnected', aborted: true };
+    }
+    const disposeAbortFetch = forwardAbortToBrowserFetch(page, abortId, options.signal);
     let rawPromise;
     try {
         rawPromise = page.evaluate(async (data) => {
         try {
+            // Registered synchronously, before the first await: CDP runs evaluates in order, so a
+            // Stop that arrives right after dispatch always finds this controller.
+            const abortCtl = new AbortController();
+            if (data.abortId) {
+                window.__proxyAborts = window.__proxyAborts || {};
+                window.__proxyAborts[data.abortId] = abortCtl;
+            }
             // Mirrors src/api/reasoning.js: page.evaluate cannot import ES modules.
             const partsText = (v) => {
                 if (typeof v === 'string') return v;
@@ -1619,7 +1633,8 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
             const response = await fetch(data.apiUrl, {
                 method: 'POST',
                 headers,
-                body: JSON.stringify(data.payload)
+                body: JSON.stringify(data.payload),
+                signal: abortCtl.signal
             });
 
             if (response.ok) {
@@ -1762,21 +1777,37 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
             return { success: false, status: response.status, statusText: response.statusText, errorBody };
         } catch (error) {
             return { success: false, error: error.toString() };
+        } finally {
+            if (data.abortId && window.__proxyAborts) delete window.__proxyAborts[data.abortId];
         }
         }, requestBody);
     } catch (e) {
         captchaWatcher.stop();
+        disposeAbortFetch();
         return { success: false, error: String(e) };
     }
+    // Keep forwarding Stop until the in-page fetch has really settled (also after a captcha
+    // abandoned it): only then detach the listener.
+    rawPromise.then(() => {}, () => {}).then(disposeAbortFetch);
 
+    const clientAbort = abortSignalPromise(options.signal);
     let outcome;
     try {
         outcome = await Promise.race([
             rawPromise.then(value => ({ type: 'response', value })),
-            captchaWatcher.promise.then(signal => ({ type: 'captcha', signal }))
+            captchaWatcher.promise.then(signal => ({ type: 'captcha', signal })),
+            clientAbort.promise.then(() => ({ type: 'aborted' }))
         ]);
     } finally {
         captchaWatcher.stop();
+        clientAbort.dispose();
+    }
+
+    if (outcome.type === 'aborted') {
+        // Stop: the abort was forwarded into the tab. Give the evaluate a moment to unwind
+        // before the tab goes back to the pool, and report it as a plain client abort.
+        await Promise.race([rawPromise.catch(() => {}), delay(5_000)]);
+        return { success: false, error: 'Client disconnected', aborted: true };
     }
 
     if (outcome.type === 'captcha') {
@@ -1849,6 +1880,13 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     // response body can't be waited on, so return an actionable message.
     const retryOpts = applyRetryReasoningSuppression(options, response);
     const retryOnFreshChat = async () => {
+        // Part of the answer already reached the client: a retry would stream a second, different
+        // answer straight after it (glued/duplicated text). Fail instead; the client keeps the
+        // partial text and the error chunk tells it the answer was cut short.
+        if (retryWouldDuplicateOutput(response)) {
+            logWarn('[retry] skipped: content was already streamed to the client; a retry would duplicate the answer');
+            return { error: 'Qwen interrupted the response after part of it was delivered. Not retrying, to avoid a duplicated answer.', chatId };
+        }
         if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
         await delay(RETRY_DELAY);
         const input = await resolveFreshChatInput(retryOpts, message, files);
@@ -1861,6 +1899,10 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
     // never claim verification (gotcha #52) - retry bounded on a fresh chat
     // and return a plain error once the budget is spent.
     if (isWafRejectionResponse(response)) {
+        if (retryWouldDuplicateOutput(response)) {
+            logError(`[waf-rejection] arrived after content was already streamed - not retrying (would duplicate the answer) ${wafRejectionExcerpt(response)}`);
+            return { error: 'Qwen rejected the request at the WAF layer after part of the answer was already delivered. Not retrying, to avoid a duplicated answer.', chatId };
+        }
         if (shouldRetryWafRejection(response, retryCount, MAX_RETRY_COUNT)) {
             logWarn(`[waf-rejection] ${wafRejectionExcerpt(response)} - retrying on a fresh chat (${retryCount + 1}/${MAX_RETRY_COUNT})`);
             return retryOnFreshChat();
