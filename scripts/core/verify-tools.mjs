@@ -9,6 +9,8 @@ import {
     missingRequiredParams,
     toolRequiredParams,
     messagesToQwenPrompt,
+    splitQwenToolPrompt,
+    buildToolNudgeRetry,
     toolNames,
     shouldRetryToolCall,
     forcedToolName,
@@ -910,7 +912,100 @@ check('guard: [Tool result for ...] quoted inside a code fence alongside a real 
     assert.equal(r.dropped.some(isHallucinatedToolResultDrop), false);
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result
+console.log('\nsplitQwenToolPrompt & buildToolNudgeRetry (system_message separation):');
+check('single user turn puts # Tool Use, system, and Reminder into systemMessage only', () => {
+    const { systemMessage, messageContent } = splitQwenToolPrompt(
+        [{ role: 'system', content: 'Be terse.' }, { role: 'user', content: 'Read config.json' }],
+        [READ_TOOL]
+    );
+    assert.ok(systemMessage.includes('Be terse.'), 'system instruction missing from systemMessage');
+    assert.ok(systemMessage.includes('# Tool Use'), '# Tool Use missing from systemMessage');
+    assert.ok(systemMessage.includes('"name":"read_file"'), 'tool schema missing from systemMessage');
+    assert.ok(systemMessage.includes('[Reminder:'), 'reminder missing from systemMessage');
+    assert.equal(messageContent, 'Read config.json');
+    assert.ok(!messageContent.includes('# Tool Use') && !messageContent.includes('[Reminder:'));
+    assert.ok(!messageContent.includes('Be terse.'));
+});
+
+check('supports developer role inside systemMessage without leaking into messageContent', () => {
+    const { systemMessage, messageContent } = splitQwenToolPrompt(
+        [{ role: 'developer', content: 'Follow strict rules.' }, { role: 'user', content: 'hi' }],
+        [READ_TOOL]
+    );
+    assert.ok(systemMessage.includes('Follow strict rules.'));
+    assert.equal(messageContent, 'hi');
+});
+
+check('multi-turn tool history keeps turns in messageContent and instructions in systemMessage', () => {
+    const msgs = [
+        { role: 'system', content: 'Sys prompt' },
+        { role: 'user', content: 'Read config.json' },
+        {
+            role: 'assistant', content: null,
+            tool_calls: [{ id: 'call_x1', type: 'function', function: { name: 'read_file', arguments: '{"path":"config.json"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'call_x1', name: 'read_file', content: '{"key":"v"}' },
+        { role: 'user', content: 'What is in key?' }
+    ];
+    const { systemMessage, messageContent } = splitQwenToolPrompt(msgs, [READ_TOOL], 'required');
+    assert.ok(systemMessage.includes('Sys prompt'));
+    assert.ok(systemMessage.includes('# Tool Use'));
+    assert.ok(systemMessage.includes('You MUST call at least one tool'));
+    assert.ok(systemMessage.includes('[Reminder:'));
+    assert.ok(messageContent.includes('USER: Read config.json'));
+    assert.ok(messageContent.includes('```tool_call'));
+    assert.ok(messageContent.includes('[Tool result for read_file (id=call_x1)]: {"key":"v"}'));
+    assert.ok(messageContent.includes('USER: What is in key?'));
+    assert.ok(!messageContent.includes('# Tool Use') && !messageContent.includes('[Reminder:') && !messageContent.includes('Sys prompt'));
+});
+
+check('tool_choice=none omits # Tool Use and Reminder from systemMessage', () => {
+    const { systemMessage, messageContent } = splitQwenToolPrompt(
+        [{ role: 'system', content: 'Sys only' }, { role: 'user', content: 'Hello' }],
+        [READ_TOOL],
+        'none'
+    );
+    assert.equal(systemMessage, 'Sys only');
+    assert.equal(messageContent, 'Hello');
+});
+
+check('buildToolNudgeRetry puts hard nudge into retrySystem and leaves retryMessage clean', () => {
+    const { retryMessage, retrySystem } = buildToolNudgeRetry({
+        messageContent: 'Read config.json',
+        systemMessage: '# Tool Use ...',
+        isSoft: false,
+        isHallucinated: false,
+        names: 'read_file',
+        dropped: ['malformed tool_call block']
+    });
+    assert.equal(retryMessage, 'Read config.json');
+    assert.ok(retrySystem.startsWith('# Tool Use ...'));
+    assert.ok(retrySystem.includes('IMPORTANT: Use a tool call now.'));
+    assert.ok(retrySystem.includes('malformed tool_call block'));
+});
+
+check('buildToolNudgeRetry puts soft nudge & hallucinated nudge into retrySystem even when systemMessage is null', () => {
+    const soft = buildToolNudgeRetry({
+        messageContent: 'Explain read_file',
+        systemMessage: null,
+        isSoft: true,
+        prevDraft: 'Example:\n```tool_call\n{}\n```'
+    });
+    assert.equal(soft.retryMessage, 'Explain read_file');
+    assert.ok(soft.retrySystem.includes('[Your previous draft response'));
+    assert.ok(soft.retrySystem.includes('If you intended to call a tool'));
+
+    const halluc = buildToolNudgeRetry({
+        messageContent: 'Run test',
+        systemMessage: 'Sys',
+        isHallucinated: true,
+        names: 'read_file'
+    });
+    assert.equal(halluc.retryMessage, 'Run test');
+    assert.ok(halluc.retrySystem.includes('NEVER write "[Tool result for ...]"'));
+});
+
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result, +6 system_message split & nudge
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

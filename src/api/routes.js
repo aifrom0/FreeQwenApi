@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -416,8 +416,10 @@ async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal
     // Attachments the client passed ready-made in messages[].files.
     const clientFiles = hasTools ? [] : messages.filter(m => m?.role === 'user').flatMap(m => m.files || []);
     const uniqueClientFiles = [...new Map(clientFiles.map(f => [f?.id || f?.url || f, f])).values()];
+    const split = hasTools ? splitQwenToolPrompt(messages, tools, toolChoice) : null;
     return {
-        message: hasTools ? messagesToQwenPrompt(messages, tools, toolChoice) : buildStatelessTranscript(messages),
+        message: hasTools ? split.messageContent : buildStatelessTranscript(messages),
+        systemMessage: hasTools ? split.systemMessage : extractSystemMessage(messages),
         files: [...uniqueClientFiles, ...prepared.files],
         tokenObj: prepared.tokenObj
     };
@@ -1569,16 +1571,21 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 if (imageFiles.length) logInfo(`Prepared ${imageFiles.length} attachment(s) for Qwen`);
             }
 
-            // When tools are present, fold the entire messages array (including system,
-            // history, tool calls/results) into one Qwen-readable prompt using the
-            // tool_call fence format that Qwen Web understands.  Qwen's web API does not
-            // natively parse OpenAI tool schemas, so we never send payload.tools to it.
+            // When tools are present, keep conversation turns in `messageContent` and
+            // move all system instructions, `# Tool Use` schemas/rules, and reminders
+            // into `payload.system_message` via splitQwenToolPrompt().
             let messageContent;
             let files = imageFiles;
-            let promptSystemMessage = null; // system sent separately only when NO tools
+            let toolAwareSystemMessage = null;
             if (hasTools) {
-                messageContent = messagesToQwenPrompt(messages, combinedTools, tool_choice);
-                logInfo('Tool-aware prompt built via messagesToQwenPrompt (tool_call fence format)');
+                const split = splitQwenToolPrompt(messages, combinedTools, tool_choice);
+                if (!split.messageContent && (messages || []).every(m => !m || isSystemRole(m))) {
+                    logError('No user messages in request');
+                    return res.status(400).json({ error: 'No user messages in request' });
+                }
+                messageContent = split.messageContent;
+                toolAwareSystemMessage = split.systemMessage;
+                logInfo('Tool instructions placed in system_message via splitQwenToolPrompt (tool_call fence format)');
             } else {
                 // A brand-new Qwen chat has no memory: send the whole history.
                 const historyChatId = resolveQwenChatId(effectiveChatId);
@@ -1593,7 +1600,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 if (preparedInput.folded) {
                     logInfo('OpenAI/Hermes transcript folded into user message for context/tool-result preservation');
                 }
-                promptSystemMessage = systemMessage;
+                toolAwareSystemMessage = systemMessage;
 
                 // Images already moved to files[]; Qwen requires string content.
                 if (Array.isArray(messageContent)) {
@@ -1603,21 +1610,17 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
 
             // Fresh-chat retries (captcha / CHAT_IN_PROGRESS / stream timeout) start a
             // new Qwen chat with no memory, so resend a self-contained transcript.
-            // Tool routes already folded it into messageContent via messagesToQwenPrompt.
+            // Tool routes already folded conversation turns into messageContent via splitQwenToolPrompt.
             const freshChatMessage = hasTools ? messageContent : buildStatelessTranscript(messages);
             const prepareFreshChat = originalMessages
                 ? () => buildFreshChatInput(originalMessages, { tools: combinedTools, toolChoice: tool_choice, signal })
                 : null;
 
-            // qwenTools: only used for native-call collection when NOT using prompt-based tools
-            // When hasTools, tools are encoded in the prompt; Qwen Web cannot parse payload.tools
+            // qwenTools: tool schemas live in payload.system_message; Qwen Web cannot parse payload.tools
             const qwenTools = null;
 
-            // When tools are present, the full system+tools+history is already in messageContent
-            // (built by messagesToQwenPrompt). Do not send a separate system message in that case.
-            const toolAwareSystemMessage = hasTools ? null : applyToolPrompt(promptSystemMessage, combinedTools);
             if (toolAwareSystemMessage) {
-                logInfo(`System message (non-tool): ${toolAwareSystemMessage.substring(0, 50)}${toolAwareSystemMessage.length > 50 ? '...' : ''}`);
+                logInfo(`System message: ${toolAwareSystemMessage.substring(0, 50)}${toolAwareSystemMessage.length > 50 ? '...' : ''}`);
             }
 
             if (isMeta) {
@@ -1646,7 +1649,6 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 logDebug(`[model-resolve] ${JSON.stringify({ requested: resolvedModel.requested, mapped: mappedModel, reason: resolvedModel.reason, endpoint: '/api/chat/completions' })}`);
             }
             logInfo(`Using model: ${mappedModel}`);
-            if (systemMessage) logInfo(`System message: ${systemMessage.substring(0, 50)}${systemMessage.length > 50 ? '...' : ''}`);
 
             // Log full message history
             logInfo(`History contains ${messages.length} messages: ${messages.map(m => m.role).join(', ')}`);
@@ -1666,7 +1668,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             }
 
             const usageContext = {
-                promptText: typeof messageContent === 'string' ? messageContent : '',
+                promptText: [toolAwareSystemMessage, messageContent]
+                    .filter(part => typeof part === 'string' && part.length > 0)
+                    .join('\n\n'),
                 messages,
                 tools: combinedTools
             };

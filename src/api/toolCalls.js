@@ -1140,29 +1140,25 @@ function _toolUseBlock(toolDefs, constraint) {
  * @param {*}      [tool_choice] - OpenAI tool_choice value (optional)
  * @returns {string}  Complete prompt ready to send as the user message
  */
-export function messagesToQwenPrompt(messages, tools = null, tool_choice = null) {
-    const parts = [];
-    let toolBlock = null;
-
-    // Build pinned tool-use block if tools are present and tool_choice != 'none'
-    if (tools && Array.isArray(tools) && tools.length > 0 && tool_choice !== 'none') {
-        const defs = [];
-        for (const t of tools) {
-            if (!t || typeof t !== 'object') continue;
-            const fn = _fnOf(t);
-            if (!fn || typeof fn !== 'object' || !fn.name) continue;
-            defs.push({
-                name: fn.name,
-                description: fn.description || '',
-                parameters: fn.parameters || {}
-            });
-        }
-        if (defs.length > 0) {
-            toolBlock = _toolUseBlock(defs, _choiceInstruction(tool_choice));
-        }
+function _buildToolUseBlock(tools, tool_choice) {
+    if (!tools || !Array.isArray(tools) || tools.length === 0 || tool_choice === 'none') {
+        return null;
     }
+    const defs = [];
+    for (const t of tools) {
+        if (!t || typeof t !== 'object') continue;
+        const fn = _fnOf(t);
+        if (!fn || typeof fn !== 'object' || !fn.name) continue;
+        defs.push({
+            name: fn.name,
+            description: fn.description || '',
+            parameters: fn.parameters || {}
+        });
+    }
+    return defs.length > 0 ? _toolUseBlock(defs, _choiceInstruction(tool_choice)) : null;
+}
 
-    // Build id->name map from assistant tool_calls for tool result labelling
+function _buildIdToNameMap(messages) {
     const idToName = {};
     for (const m of messages || []) {
         if (!m || m.role !== 'assistant') continue;
@@ -1171,9 +1167,19 @@ export function messagesToQwenPrompt(messages, tools = null, tool_choice = null)
             if (tc && tc.id && fn.name) idToName[tc.id] = fn.name;
         }
     }
+    return idToName;
+}
 
-    // Serialise each message
+function _serializeMessages(messages, {
+    prefixUser = false,
+    inlineSystem = true,
+    systemPrefix = '[System instruction]: '
+} = {}) {
+    const idToName = _buildIdToNameMap(messages);
+    const systemParts = [];
+    const bodyParts = [];
     const combined = new Set(); // tool_call_ids already included inline with assistant
+
     for (let i = 0; i < (messages || []).length; i++) {
         const m = messages[i];
         if (!m || typeof m !== 'object') continue;
@@ -1182,10 +1188,14 @@ export function messagesToQwenPrompt(messages, tools = null, tool_choice = null)
         const content = _stringifyContent(m.content);
 
         if (role === 'system') {
-            parts.push(`[System instruction]: ${content}`);
+            if (!content) continue;
+            if (inlineSystem) {
+                bodyParts.push(`${systemPrefix}${content}`);
+            } else {
+                systemParts.push(content);
+            }
         } else if (role === 'assistant') {
             if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
-                // Render tool calls as fence blocks, then inline any following tool results
                 const blocks = [];
                 for (const tc of m.tool_calls) {
                     const fn = (tc && tc.function) || {};
@@ -1199,7 +1209,6 @@ export function messagesToQwenPrompt(messages, tools = null, tool_choice = null)
                     );
                 }
                 let text = `[Assistant]: ${content}\n` + blocks.join('\n');
-                // Collect following tool result messages and inline them
                 for (let j = i + 1; j < messages.length; j++) {
                     const nm = messages[j];
                     if (!nm || nm.role !== 'tool') break;
@@ -1208,26 +1217,108 @@ export function messagesToQwenPrompt(messages, tools = null, tool_choice = null)
                     const name = nm.name || idToName[tcid] || 'tool';
                     text += `\n[Tool result for ${name} (id=${tcid})]: ` + _stringifyContent(nm.content);
                 }
-                parts.push(text);
+                bodyParts.push(text);
             } else {
-                parts.push(`[Assistant]: ${content}`);
+                bodyParts.push(`[Assistant]: ${content}`);
             }
         } else if (role === 'tool') {
             const tcid = m.tool_call_id || '';
             if (combined.has(tcid)) continue; // already inlined above
             const name = m.name || idToName[tcid] || 'tool';
-            parts.push(`[Tool result for ${name} (id=${tcid})]: ${content}`);
+            bodyParts.push(`[Tool result for ${name} (id=${tcid})]: ${content}`);
         } else {
-            // user (or unknown role) — prefix with USER: when tools are active so the model
-            // clearly distinguishes user input from system/tool context in long prompts.
-            // Without tools, keep plain text to avoid noise in simple conversations.
-            parts.push(toolBlock ? `USER: ${content}` : content);
+            bodyParts.push(prefixUser ? `USER: ${content}` : content);
         }
     }
 
-    if (toolBlock) parts.push(_TOOL_REMINDER);
+    return { systemParts, bodyParts };
+}
 
-    const bodyText = parts.filter(Boolean).join('\n\n');
+/**
+ * Split OpenAI messages + tools into `systemMessage` (all system/developer
+ * instructions, `# Tool Use` schema/rules, and the tool reminder) and
+ * `messageContent` (only conversation turns — no tool instructions).
+ *
+ * @param {Array}  messages      - OpenAI messages array
+ * @param {Array}  [tools]       - OpenAI tools array (optional)
+ * @param {*}      [tool_choice] - OpenAI tool_choice value (optional)
+ * @returns {{ systemMessage: string|null, messageContent: string }}
+ */
+export function splitQwenToolPrompt(messages, tools = null, tool_choice = null) {
+    const toolBlock = _buildToolUseBlock(tools, tool_choice);
+    const nonSystemMessages = (messages || []).filter(m => {
+        if (!m || typeof m !== 'object') return false;
+        const role = m.role || 'user';
+        return role !== 'system' && role !== 'developer';
+    });
+    const isMultiTurnOrNonUser = nonSystemMessages.length > 1
+        || nonSystemMessages.some(m => m.role === 'assistant' || m.role === 'tool');
+
+    const { systemParts, bodyParts } = _serializeMessages(messages, {
+        prefixUser: isMultiTurnOrNonUser,
+        inlineSystem: false
+    });
+
+    if (toolBlock) {
+        systemParts.push(toolBlock, _TOOL_REMINDER.trim());
+    }
+
+    const systemMessage = systemParts.filter(Boolean).join('\n\n') || null;
+    const messageContent = bodyParts.filter(Boolean).join('\n\n');
+    return { systemMessage, messageContent };
+}
+
+/**
+ * Build the one-shot nudge retry payload keeping `messageContent` free of tool
+ * instructions and placing all nudge guidance into `payload.system_message`.
+ */
+export function buildToolNudgeRetry({
+    messageContent,
+    systemMessage = null,
+    isSoft = false,
+    isHallucinated = false,
+    prevDraft = '',
+    names = '',
+    dropped = []
+} = {}) {
+    let nudge;
+    if (isSoft) {
+        const draft = String(prevDraft || '').trim();
+        const draftSection = draft
+            ? `[Your previous draft response — not yet sent to the user]:\n${draft.slice(0, 2000)}\n\n`
+            : '';
+        nudge = `${draftSection}If you intended to call a tool, resend the response with the tool call JSON in a \`\`\`tool_call block on its own line. If this was only an example or explanation, reply normally without a tool call.`;
+    } else if (isHallucinated) {
+        nudge = `IMPORTANT: Your previous attempt wrote "[Tool result for ...]" yourself instead of waiting for real tool execution. NEVER write "[Tool result for ...]" or fabricate tool outputs. If you need to call a tool, respond ONLY with valid \`\`\`tool_call JSON block(s) using one of these tools: ${names}, and stop immediately after the block(s). If no tool is needed, reply normally without any "[Tool result for ...]" text.`;
+    } else {
+        const reason = Array.isArray(dropped) && dropped.length > 0
+            ? ` Previous attempt was rejected: ${dropped.join('; ')}.`
+            : '';
+        nudge = `IMPORTANT: Use a tool call now.${reason} Respond ONLY with a valid \`\`\`tool_call JSON block using one of these tools: ${names}.`;
+    }
+
+    const retrySystem = [systemMessage, nudge].filter(s => typeof s === 'string' && s.trim()).join('\n\n');
+    return { retryMessage: messageContent, retrySystem };
+}
+
+/**
+ * Convert an OpenAI messages array + tools into a single Qwen-Web prompt string.
+ *
+ * @param {Array}  messages    - OpenAI messages array
+ * @param {Array}  [tools]     - OpenAI tools array (optional)
+ * @param {*}      [tool_choice] - OpenAI tool_choice value (optional)
+ * @returns {string}  Complete prompt ready to send as the user message
+ */
+export function messagesToQwenPrompt(messages, tools = null, tool_choice = null) {
+    const toolBlock = _buildToolUseBlock(tools, tool_choice);
+    const { bodyParts } = _serializeMessages(messages, {
+        prefixUser: Boolean(toolBlock),
+        inlineSystem: true
+    });
+
+    if (toolBlock) bodyParts.push(_TOOL_REMINDER);
+
+    const bodyText = bodyParts.filter(Boolean).join('\n\n');
     return toolBlock ? `${toolBlock}\n\n${bodyText}` : bodyText;
 }
 

@@ -17,7 +17,8 @@ import {
     enforceToolChoice,
     forcedToolName,
     softNudgeAllowed,
-    isHallucinatedToolResultDrop
+    isHallucinatedToolResultDrop,
+    buildToolNudgeRetry
 } from './toolCalls.js';
 import {
     isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage,
@@ -1893,7 +1894,8 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
         const input = await resolveFreshChatInput(retryOpts, message, files);
         if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
         if (input.error) return { error: `Retry on a new chat failed: ${input.error}`, status: 502, chatId };
-        return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, systemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, input.options);
+        const nextSystemMessage = input.systemMessage !== undefined ? input.systemMessage : systemMessage;
+        return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, input.options);
     };
     // Silent WAF rejection: the body carries FAIL_SYS_*/RGV587/
     // _____tmd_____/punish but no captcha is visible in the tab. Never pop up,
@@ -2185,24 +2187,16 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                 const names = forcedToolName(toolChoice) || Array.from(allowedToolNames).join(', ');
                 const isSoft = retryDecision === 'soft';
                 const isHallucinated = first.textDropped.some(isHallucinatedToolResultDrop);
-                let nudge;
-                if (isSoft) {
-                    // Neutral nudge: include a preview of the previous draft (same parent_id
-                    // means Qwen has no other way to know which example/snippet is referenced).
-                    // Do NOT command "Use a tool NOW" — that would turn examples into commands.
-                    const prevDraft = String(response.data?.choices?.[0]?.message?.content || '').trim();
-                    const draftSection = prevDraft
-                        ? `\n\n[Your previous draft response — not yet sent to the user]:\n${prevDraft.slice(0, 2000)}\n`
-                        : '\n';
-                    nudge = `${draftSection}\nIf you intended to call a tool, resend the response with the tool call JSON in a \`\`\`tool_call block on its own line. If this was only an example or explanation, reply normally without a tool call.`;
-                } else if (isHallucinated) {
-                    nudge = `\n\nIMPORTANT: Your previous attempt wrote "[Tool result for ...]" yourself instead of waiting for real tool execution. NEVER write "[Tool result for ...]" or fabricate tool outputs. If you need to call a tool, respond ONLY with valid \`\`\`tool_call JSON block(s) using one of these tools: ${names}, and stop immediately after the block(s). If no tool is needed, reply normally without any "[Tool result for ...]" text.`;
-                } else {
-                    const reason = first.textDropped.length > 0 ? ` Previous attempt was rejected: ${first.textDropped.join('; ')}.` : '';
-                    nudge = `\n\nIMPORTANT: Use a tool call now.${reason} Respond ONLY with a valid \`\`\`tool_call JSON block using one of these tools: ${names}.`;
-                }
-                const retryMessage = `${messageContent}${nudge}`;
-                const retrySystem = (!isSoft && systemMessage) ? `${systemMessage}${nudge}`.trim() : systemMessage;
+                const prevDraft = String(response.data?.choices?.[0]?.message?.content || '').trim();
+                const { retryMessage, retrySystem } = buildToolNudgeRetry({
+                    messageContent,
+                    systemMessage,
+                    isSoft,
+                    isHallucinated,
+                    prevDraft,
+                    names,
+                    dropped: first.textDropped
+                });
                 const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, files, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools);
                 logWarn(`Tool call missing/broken; retrying once with ${isSoft ? 'soft' : 'hard'} nudge. dropped=${first.textDropped.join('; ') || 'none'}`);
                 options = { ...options, _toolRetryDone: true };
