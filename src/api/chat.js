@@ -30,7 +30,8 @@ import {
     shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
     isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText,
     isWafRejectionResponse, shouldRetryWafRejection, isCaptchaVisibleBox,
-    isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch
+    isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch,
+    isStaleChatOrParentError, isWeakStaleChatSignal
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -1118,6 +1119,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
         let buffer = '';
         let fullContent = '';
         let responseId = null;
+        let responseChatId = null;
         let usage = null;
         let streamError = null;
 
@@ -1148,8 +1150,12 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                     return;
                 }
 
-                if (chunk['response.created']) responseId = chunk['response.created'].response_id;
-                if (chunk.response_id) responseId = chunk.response_id;
+                const rc = chunk['response.created'];
+                if (rc && typeof rc === 'object') {
+                    if (rc.response_id || rc.responseId) responseId = rc.response_id || rc.responseId;
+                    if (rc.chat_id || rc.chatId) responseChatId = rc.chat_id || rc.chatId;
+                }
+                if (chunk.response_id || chunk.responseId) responseId = chunk.response_id || chunk.responseId;
 
                 if (chunk.choices && chunk.choices[0]) {
                     const choice = chunk.choices[0];
@@ -1265,7 +1271,8 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                 finish_reason: 'stop'
             }],
             usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-            response_id: responseId
+            response_id: responseId,
+            ...(responseChatId ? { chatId: responseChatId } : {})
         };
         if (native.calls.length > 0) resultData.native_tool_calls = native.calls;
         if (native.dropped.length > 0) resultData.native_tool_dropped = native.dropped;
@@ -1794,6 +1801,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                 let fullContent = '';
                 let fullReasoning = '';
                 let responseId = null;
+                let responseChatId = null;
                 let usage = null;
                 let streamError = null;
                 let graceTimer = null;
@@ -1835,8 +1843,12 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                             return;
                         }
 
-                        if (chunk['response.created']) responseId = chunk['response.created'].response_id;
-                        if (chunk.response_id) responseId = chunk.response_id;
+                        const rc = chunk['response.created'];
+                        if (rc && typeof rc === 'object') {
+                            if (rc.response_id || rc.responseId) responseId = rc.response_id || rc.responseId;
+                            if (rc.chat_id || rc.chatId) responseChatId = rc.chat_id || rc.chatId;
+                        }
+                        if (chunk.response_id || chunk.responseId) responseId = chunk.response_id || chunk.responseId;
                         if (chunk.choices && chunk.choices[0]) {
                             const choice = chunk.choices[0];
                             const delta = choice.delta || choice.message;
@@ -1921,7 +1933,8 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                         finish_reason: 'stop'
                     }],
                     usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-                    response_id: responseId
+                    response_id: responseId,
+                    ...(responseChatId ? { chatId: responseChatId } : {})
                 };
                 if (native.calls.length > 0) resultData.native_tool_calls = native.calls;
                 if (native.dropped.length > 0) resultData.native_tool_dropped = native.dropped;
@@ -2070,7 +2083,11 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
             logWarn('[retry] skipped: content was already streamed to the client; a retry would duplicate the answer');
             return { error: 'Qwen interrupted the response after part of it was delivered. Not retrying, to avoid a duplicated answer.', chatId };
         }
-        if (chatId && options.chatCreatedHere && !options.keepChat) deleteChatV2(chatId).catch(() => {});
+        // `chatCreatedHere` alone says whether this chat is the proxy's (a client-supplied chat, or the
+        // chat of a continued session, enters sendMessage() with a chatId and is never flagged). `keepChat`
+        // must NOT veto the delete: it is true for nearly every request and would orphan the chat that
+        // this retry is about to abandon.
+        if (chatId && options.chatCreatedHere) deleteChatV2(chatId).catch(() => {});
         await delay(RETRY_DELAY);
         const input = await resolveFreshChatInput(retryOpts, message, files);
         if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
@@ -2107,6 +2124,18 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
         }
         if (!response.captcha) notifyCaptcha('response-body', 'handle-api-error');
         return { error: CAPTCHA_NOTICE, verification: true, captcha: true, chatId };
+    }
+
+    // Stale chat / parent_id (e.g. deleted chat on Qwen UI or expired parent):
+    // automatically start a fresh chat and replay full history when available.
+    if ((parentId || typeof options.prepareFreshChat === 'function') && isStaleChatOrParentError(response) && !retryWouldDuplicateOutput(response)) {
+        // A bare 404 (no chat/parent wording) may be a wrong endpoint or a WAF page: one fresh chat is
+        // enough to find out, more would only create junk chats.
+        const staleBudget = isWeakStaleChatSignal(response) ? Math.min(1, MAX_RETRY_COUNT) : MAX_RETRY_COUNT;
+        if (retryCount < staleBudget) {
+            logWarn(`[session] stale chat/parent error (${errorDetail}); retrying on a fresh chat (${retryCount + 1}/${staleBudget})`);
+            return retryOnFreshChat();
+        }
     }
 
     // Qwen still generating the previous answer (commonly the request that the
@@ -2513,16 +2542,22 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                 const apiError = apiData.data || {};
                 const errorMessage = apiError.details || apiError.code
                     || (wafBlocked ? `WAF: ${apiData.ret[0]}` : 'Qwen API returned error');
+                const detailsStr = JSON.stringify(apiError || apiData).slice(0, 500);
+                if ((parentId || typeof options.prepareFreshChat === 'function')
+                    && isStaleChatOrParentError({ error: errorMessage, details: detailsStr })
+                    && retryCount < MAX_RETRY_COUNT) {
+                    return handleApiError({ success: false, error: errorMessage, details: detailsStr, errorBody: detailsStr }, tokenObj, message, model, chatId, parentId, files, retryCount, chatType, size, waitForCompletion, onChunk, options, tools, toolChoice, systemMessage);
+                }
                 logError(`Qwen API error: ${errorMessage}`);
-                return { error: errorMessage, details: JSON.stringify(apiError || apiData).slice(0, 500), chatId };
+                return { error: errorMessage, details: detailsStr, chatId };
             }
         }
 
         if (response.success) {
             logRaw(JSON.stringify(response.data));
             logInfo('Response received successfully');
-            response.data.chatId = chatId;
-            response.data.parentId = response.data.response_id;
+            response.data.chatId = response.data.chatId || chatId;
+            response.data.parentId = response.data.response_id || null;
             response.data.id = response.data.id || 'chatcmpl-' + Date.now();
 
             // Non-stream upstream responses may carry thinking in extra choices.

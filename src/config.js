@@ -93,13 +93,41 @@ export const DEFAULT_MODEL = process.env.DEFAULT_MODEL || 'qwen3.7-plus';
 // chat model it must be listed in src/AvailableModels.txt.
 export const CHAT_MEDIA_MODEL = process.env.CHAT_MEDIA_MODEL || 'qwen3.7-plus';
 export const ALLOW_UNSCOPED_SESSION_CHAT_RESTORE = toBoolean(process.env.ALLOW_UNSCOPED_SESSION_CHAT_RESTORE);
+// Reuse active Qwen chats by sending the previous assistant `response_id` as `parentId`
+// with only the new delta message(s) instead of replaying full conversation history.
+// Whenever a valid `response_id` cannot be determined, fall back to a new chat.
+export const USE_RESPONSE_ID_PARENT = process.env.USE_RESPONSE_ID_PARENT === undefined
+    ? true
+    : toBoolean(process.env.USE_RESPONSE_ID_PARENT);
+// 0 is a real value here (0 = no idle expiry / unlimited sessions / unlimited turns), so these
+// must not use `|| default`.
+function nonNegativeIntEnv(name, fallback) {
+    const raw = process.env[name];
+    if (raw === undefined || String(raw).trim() === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+export const SESSION_IDLE_TTL_MS = nonNegativeIntEnv('SESSION_IDLE_TTL_MS', 3_600_000);
+export const SESSION_MAX_SESSIONS = nonNegativeIntEnv('SESSION_MAX_SESSIONS', 16);
+export const SESSION_MAX_TURNS = nonNegativeIntEnv('SESSION_MAX_TURNS', 60);
+// Match a session by message-history prefix when the client sends NO conversation id (OpenCode
+// does not). This is the gate for the responseId -> parentId mechanism and REPLACES
+// ALLOW_UNSCOPED_SESSION_CHAT_RESTORE for it (that flag only governs the legacy IP+UA restore).
+export const SESSION_ALLOW_UNSCOPED = process.env.SESSION_ALLOW_UNSCOPED === undefined
+    ? true
+    : toBoolean(process.env.SESSION_ALLOW_UNSCOPED);
+export const SESSION_FORK_ON_REWIND = process.env.SESSION_FORK_ON_REWIND === undefined
+    ? true
+    : toBoolean(process.env.SESSION_FORK_ON_REWIND);
 // Qwen chat history cleanup mode for proxy-created Qwen chats.
 //   all / 1 / true     (default) - delete chats created by this proxy after response;
 //   failed             - delete only failed/errored chats;
 //   off / 0 / false    - delete nothing.
-// NOTE: clients usually send full conversation history, so deleting Qwen-side chats
-// does not remove context from the next request. Set to 'failed' or 'off' if you
-// need to inspect chats in Qwen UI.
+// NOTE: with USE_RESPONSE_ID_PARENT=true the proxy keeps a chat alive between turns (the next
+// turn continues it with parentId=responseId) and deletes it only when its session is
+// evicted/expired/drained at shutdown, or when a turn fails. That session-eviction delete runs
+// ONLY with 'all'; with 'failed' the chats of expired sessions stay in the Qwen UI.
+// Set to 'failed' or 'off' if you need to inspect chats in Qwen UI.
 const AUTO_DELETE_CHATS_MODE = (process.env.AUTO_DELETE_CHATS || 'all').trim().toLowerCase();
 export const AUTO_DELETE_CHATS = ['1', 'true', 'yes', 'on', 'all'].includes(AUTO_DELETE_CHATS_MODE);
 export const DELETE_FAILED_CHATS = AUTO_DELETE_CHATS || ['failed', 'error', 'errors'].includes(AUTO_DELETE_CHATS_MODE);

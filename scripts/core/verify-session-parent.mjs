@@ -1,0 +1,552 @@
+// Offline verification for responseId-as-parentId session continuation,
+// delta prompt building, checkpoint forking, fallback-to-new-chat invariants,
+// stale chat/parent detection, and SSE response.created parsing.
+import './isolate-test-logs.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {
+    SessionStore,
+    canonMessage,
+    hashMessages,
+    fpMessage,
+    ctxHash,
+    commonPrefix,
+    turnChatOwnership
+} from '../../src/api/sessionStore.js';
+import { buildContinuationDeltaPrompt, splitQwenToolPrompt } from '../../src/api/toolCalls.js';
+import { isStaleChatOrParentError, isWeakStaleChatSignal } from '../../src/api/resilience.js';
+import { executeApiRequestWithNodeStreaming } from '../../src/api/chat.js';
+
+let checks = 0;
+function check(name, fn) {
+    fn();
+    checks++;
+    console.log(`  ok - ${name}`);
+}
+async function checkAsync(name, fn) {
+    await fn();
+    checks++;
+    console.log(`  ok - ${name}`);
+}
+
+const TOOLS = [
+    {
+        type: 'function',
+        function: {
+            name: 'read_file',
+            description: 'Read a file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+        }
+    }
+];
+
+console.log('\nSessionStore: responseId -> parentId lifecycle:');
+
+check('turn 1 plans new chat; missing responseId refuses commit so turn 2 also starts new chat', () => {
+    const store = new SessionStore();
+    const msgs1 = [{ role: 'system', content: 'Sys' }, { role: 'user', content: 'Hi' }];
+    const p1 = store.plan({ messages: msgs1, clientKey: 'c1' });
+    assert.equal(p1.kind, 'new');
+    assert.equal(p1.chatId, null);
+    assert.equal(p1.parentId, null);
+
+    const cMissing = store.commit(p1, { chatId: 'qwen-chat-1', responseId: '' });
+    assert.equal(cMissing.committed, false);
+    assert.equal(store.pool.size, 0);
+
+    const msgs2 = [...msgs1, { role: 'assistant', content: 'Hello' }, { role: 'user', content: 'Next' }];
+    const p2 = store.plan({ messages: msgs2, clientKey: 'c1' });
+    assert.equal(p2.kind, 'new');
+    assert.equal(p2.chatId, null);
+    assert.equal(p2.parentId, null);
+});
+
+check('multi-turn continuation uses previous responseId as parentId and slices only delta', () => {
+    const store = new SessionStore();
+    const msgs1 = [{ role: 'system', content: 'Sys' }, { role: 'user', content: 'Turn 1 question' }];
+    const p1 = store.plan({ messages: msgs1, clientKey: 'c1' });
+    assert.equal(p1.kind, 'new');
+
+    const c1 = store.commit(p1, {
+        chatId: '49a5a09b-4b0f-4288-affa-b2cc75253f4d',
+        responseId: 'e0058d8f-6328-4bc7-94b9-ac59754cc079',
+        assistantContent: 'Chào anh yêu!'
+    });
+    assert.equal(c1.committed, true);
+
+    const msgs2 = [
+        ...msgs1,
+        { role: 'assistant', content: 'Chào anh yêu!' },
+        { role: 'user', content: 'Turn 2 question' }
+    ];
+    const p2 = store.plan({ messages: msgs2, clientKey: 'c1' });
+    assert.equal(p2.kind, 'continue');
+    assert.equal(p2.chatId, '49a5a09b-4b0f-4288-affa-b2cc75253f4d');
+    assert.equal(p2.parentId, 'e0058d8f-6328-4bc7-94b9-ac59754cc079');
+    assert.equal(p2.baseN, 3);
+
+    const delta2 = buildContinuationDeltaPrompt(msgs2, p2.baseN);
+    assert.equal(delta2.messageContent, 'Turn 2 question');
+    assert.ok(!delta2.messageContent.includes('Turn 1 question'));
+    assert.ok(!delta2.messageContent.includes('Chào anh yêu!'));
+});
+
+check('tool-calling loop continues with responseId as parentId and formats only tool delta', () => {
+    const store = new SessionStore();
+    const msgs1 = [{ role: 'system', content: 'Be precise.' }, { role: 'user', content: 'Read index.js' }];
+    const p1 = store.plan({ messages: msgs1, tools: TOOLS, clientKey: 'c1' });
+    assert.equal(p1.kind, 'new');
+
+    const tc = [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"index.js"}' } }];
+    store.commit(p1, {
+        chatId: 'chat-tool-1',
+        responseId: 'resp-tool-1',
+        assistantContent: '',
+        toolCalls: tc
+    });
+
+    const msgs2 = [
+        ...msgs1,
+        { role: 'assistant', content: null, tool_calls: tc },
+        { role: 'tool', tool_call_id: 'call_1', name: 'read_file', content: 'const PORT = 3264;' }
+    ];
+    const p2 = store.plan({ messages: msgs2, tools: TOOLS, clientKey: 'c1' });
+    assert.equal(p2.kind, 'continue');
+    assert.equal(p2.chatId, 'chat-tool-1');
+    assert.equal(p2.parentId, 'resp-tool-1');
+    assert.equal(p2.baseN, 3);
+
+    const delta = buildContinuationDeltaPrompt(msgs2, p2.baseN, { tools: TOOLS });
+    assert.equal(delta.isToolContinuation, true);
+    assert.ok(delta.messageContent.includes('=== RESULT tool=read_file id=call_1 ==='));
+    assert.ok(delta.messageContent.includes('const PORT = 3264;'));
+    assert.ok(delta.messageContent.includes('[Current task]'));
+    assert.ok(delta.messageContent.includes('Read index.js'));
+    assert.ok(!delta.messageContent.includes('```tool_call'));
+
+    // Static system_message stays identical without repeating conversation turns.
+    const sysOnly = splitQwenToolPrompt(msgs2.filter(m => m.role === 'system'), TOOLS, 'auto');
+    assert.ok(sysOnly.systemMessage.includes('Be precise.'));
+    assert.ok(sysOnly.systemMessage.includes('# Tool Use'));
+    assert.equal(sysOnly.messageContent, '');
+});
+
+check('rewind / edit earlier turn forks from checkpoint parentId when available, else starts new chat', () => {
+    const store = new SessionStore();
+    const m1 = [{ role: 'user', content: 'Q1' }];
+    const p1 = store.plan({ messages: m1, clientKey: 'c1' });
+    store.commit(p1, { chatId: 'chat-f', responseId: 'r1', assistantContent: 'A1' });
+
+    const m2 = [...m1, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'Q2' }];
+    const p2 = store.plan({ messages: m2, clientKey: 'c1' });
+    store.commit(p2, { chatId: 'chat-f', responseId: 'r2', assistantContent: 'A2' });
+
+    const m3 = [...m2, { role: 'assistant', content: 'A2' }, { role: 'user', content: 'Q3' }];
+    const p3 = store.plan({ messages: m3, clientKey: 'c1' });
+    store.commit(p3, { chatId: 'chat-f', responseId: 'r3', assistantContent: 'A3' });
+
+    // Edit Q2 -> matches [Q1, A1] (lcp=2), checkpoint at n=2 has parent='r1'.
+    const editedQ2 = [{ role: 'user', content: 'Q1' }, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'Q2 edited' }];
+    const pFork = store.plan({ messages: editedQ2, clientKey: 'c1' });
+    assert.equal(pFork.kind, 'fork');
+    assert.equal(pFork.chatId, 'chat-f');
+    assert.equal(pFork.parentId, 'r1');
+    assert.equal(pFork.baseN, 2);
+    assert.equal(buildContinuationDeltaPrompt(editedQ2, pFork.baseN).messageContent, 'Q2 edited');
+
+    // Edit Q1 -> lcp=0, no valid checkpoint responseId -> must start a new chat.
+    const editedQ1 = [{ role: 'user', content: 'Q1 edited' }];
+    const pNew = store.plan({ messages: editedQ1, clientKey: 'c1' });
+    assert.equal(pNew.kind, 'new');
+    assert.equal(pNew.chatId, null);
+    assert.equal(pNew.parentId, null);
+});
+
+check('changing tools, earlier attachment, forceNewChat, or isMeta starts a new chat', () => {
+    const store = new SessionStore();
+    const m1 = [{ role: 'user', content: [{ type: 'text', text: 'See' }, { type: 'image_url', image_url: { url: 'https://x/a.png' } }] }];
+    const p1 = store.plan({ messages: m1, tools: TOOLS, clientKey: 'c1' });
+    store.commit(p1, { chatId: 'chat-x', responseId: 'rx1', assistantContent: 'Saw A' });
+
+    // 1) Tools changed
+    const m2 = [...m1, { role: 'assistant', content: 'Saw A' }, { role: 'user', content: 'Next' }];
+    assert.equal(store.plan({ messages: m2, tools: null, clientKey: 'c1' }).kind, 'new');
+
+    // 2) Earlier image replaced
+    const m2DiffImg = [
+        { role: 'user', content: [{ type: 'text', text: 'See' }, { type: 'image_url', image_url: { url: 'https://x/b.png' } }] },
+        { role: 'assistant', content: 'Saw A' },
+        { role: 'user', content: 'Next' }
+    ];
+    assert.equal(store.plan({ messages: m2DiffImg, tools: TOOLS, clientKey: 'c1' }).kind, 'new');
+
+    // 3) forceNewChat / isMeta
+    assert.equal(store.plan({ messages: m2, tools: TOOLS, clientKey: 'c1', forceNewChat: true }).kind, 'new');
+    assert.equal(store.plan({ messages: m2, tools: TOOLS, clientKey: 'c1', isMeta: true }).kind, 'new');
+});
+
+check('explicit responseId / chatId resolution and fallback to new chat when responseId missing', () => {
+    const store = new SessionStore();
+    store.recordResponseId('resp-known', 'chat-known');
+
+    // 1) Explicit response_id without chat_id -> resolves chat-known
+    const pByResp = store.plan({
+        messages: [
+            { role: 'user', content: 'Hi' },
+            { role: 'assistant', content: 'Hello' },
+            { role: 'user', content: 'Follow up' }
+        ],
+        explicitParentId: 'resp-known'
+    });
+    assert.equal(pByResp.kind, 'continue');
+    assert.equal(pByResp.chatId, 'chat-known');
+    assert.equal(pByResp.parentId, 'resp-known');
+    assert.equal(pByResp.baseN, 2);
+
+    // 2) Unknown response_id without chat_id -> cannot determine -> new chat
+    const pUnknownResp = store.plan({
+        messages: [{ role: 'user', content: 'Hi' }],
+        explicitParentId: 'resp-missing'
+    });
+    assert.equal(pUnknownResp.kind, 'new');
+    assert.equal(pUnknownResp.chatId, null);
+    assert.equal(pUnknownResp.parentId, null);
+
+    // 3) Explicit chat_id without parentId when prior turns exist and no session -> new chat
+    const pMissingParent = store.plan({
+        messages: [
+            { role: 'user', content: 'Hi' },
+            { role: 'assistant', content: 'Hello' },
+            { role: 'user', content: 'Follow up' }
+        ],
+        explicitChatId: 'some-old-chat-uuid'
+    });
+    assert.equal(pMissingParent.kind, 'new');
+    assert.equal(pMissingParent.chatId, null);
+    assert.equal(pMissingParent.parentId, null);
+
+    // 4) Precreated empty chat via POST /api/chats on turn 1 (no prior turns) keeps explicitChatId
+    const pPrecreated = store.plan({
+        messages: [{ role: 'user', content: 'First msg' }],
+        explicitChatId: 'precreated-uuid'
+    });
+    assert.equal(pPrecreated.kind, 'new');
+    assert.equal(pPrecreated.chatId, 'precreated-uuid');
+    assert.equal(pPrecreated.precreatedChat, true);
+});
+
+check('concurrent inFlight lock, failure cleanup, and fresh-chat switch reset checkpoints', () => {
+    const evicted = [];
+    const store = new SessionStore({ onEvict: (s, r) => evicted.push([s.chatId, r]) });
+
+    const m1 = [{ role: 'user', content: 'Hello' }];
+    const p1 = store.plan({ messages: m1, clientKey: 'c1' });
+    store.commit(p1, { chatId: 'chat-1', responseId: 'r1', assistantContent: 'Hi', proxyCreated: true });
+
+    const m2 = [...m1, { role: 'assistant', content: 'Hi' }, { role: 'user', content: 'Next' }];
+    const p2 = store.plan({ messages: m2, clientKey: 'c1' });
+    assert.equal(p2.kind, 'continue');
+    store.beginTurn(p2);
+
+    // While p2 is inFlight, a parallel request does not collide on chat-1.
+    const pConcurrent = store.plan({ messages: m2, clientKey: 'c1' });
+    assert.equal(pConcurrent.kind, 'new');
+
+    // Aborting before sending keeps session intact.
+    store.fail(p2, 'client_aborted', { sentToQwen: false });
+    assert.equal(store.plan({ messages: m2, clientKey: 'c1' }).kind, 'continue');
+
+    // Fresh-chat retry switching from chat-1 to chat-2 drops chat-1 and resets checkpoints.
+    const p2b = store.plan({ messages: m2, clientKey: 'c1' });
+    const cSwitch = store.commit(p2b, { chatId: 'chat-2', responseId: 'r2-new', assistantContent: 'Reply 2', proxyCreated: true });
+    assert.equal(cSwitch.session.chatId, 'chat-2');
+    assert.equal(cSwitch.session.checkpoints.length, 0);
+    assert.ok(evicted.some(([cid, r]) => cid === 'chat-1' && r === 'switched_to_fresh_chat'));
+});
+
+check('disambiguates two concurrent unscoped sessions by assistant content fingerprint', () => {
+    const store = new SessionStore();
+    const pA = store.plan({ messages: [{ role: 'user', content: 'Help' }], clientKey: 'c1' });
+    store.commit(pA, { chatId: 'chat-A', responseId: 'rA', assistantContent: 'Answer A' });
+
+    const pB = store.plan({ messages: [{ role: 'user', content: 'Help' }], clientKey: 'c1' });
+    store.commit(pB, { chatId: 'chat-B', responseId: 'rB', assistantContent: 'Answer B' });
+
+    const contA = store.plan({
+        messages: [
+            { role: 'user', content: 'Help' },
+            { role: 'assistant', content: 'Answer A' },
+            { role: 'user', content: 'More A' }
+        ],
+        clientKey: 'c1'
+    });
+    assert.equal(contA.kind, 'continue');
+    assert.equal(contA.chatId, 'chat-A');
+    assert.equal(contA.parentId, 'rA');
+});
+
+check('isStaleChatOrParentError detects deleted chat / missing parent but ignores model_not_found/401/429', () => {
+    assert.equal(isStaleChatOrParentError({ error: 'The chat does not exist' }), true);
+    assert.equal(isStaleChatOrParentError({ errorBody: '{"data":{"code":"chat_not_exist"}}' }), true);
+    assert.equal(isStaleChatOrParentError({ status: 404, error: 'Not Found' }), true);
+    assert.equal(isStaleChatOrParentError({ status: 404, error: 'Model not found' }), false);
+    assert.equal(isStaleChatOrParentError({ status: 401, error: 'chat not found' }), false);
+    assert.equal(isStaleChatOrParentError({ status: 429, quotaLimited: true, error: 'chat not found' }), false);
+});
+
+await checkAsync('Node SSE parser extracts chat_id and response_id from response.created + delta chunks', async () => {
+    const sseTrace = [
+        'data: {"response.created":{"chat_id": "49a5a09b-4b0f-4288-affa-b2cc75253f4d", "parent_id": "f48ef87d-87b6-40ca-9567-279026b20624", "response_id":"e0058d8f-6328-4bc7-94b9-ac59754cc079", "response_index": "0"}}',
+        '',
+        'data: {"choices": [{"delta": {"role": "assistant", "content": "Ch", "phase": "answer", "status": "typing"}}], "response_id": "e0058d8f-6328-4bc7-94b9-ac59754cc079"}',
+        '',
+        'data: {"choices": [{"delta": {"role": "assistant", "content": "ào anh yêu!", "phase": "answer", "status": "typing"}}], "response_id": "e0058d8f-6328-4bc7-94b9-ac59754cc079"}',
+        '',
+        'data: {"choices": [{"delta": {"content": "", "role": "assistant", "status": "finished", "phase": "answer"}}], "response_id": "e0058d8f-6328-4bc7-94b9-ac59754cc079"}',
+        '',
+        'data: [DONE]',
+        ''
+    ].join('\n');
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => new Response(sseTrace, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' }
+    });
+    try {
+        const res = await executeApiRequestWithNodeStreaming(
+            'https://chat.qwen.ai/api/v2/chat/completions?chat_id=49a5a09b-4b0f-4288-affa-b2cc75253f4d',
+            { model: 'qwen3.7-plus', stream: true, messages: [] },
+            'fake-token',
+            () => {}
+        );
+        assert.equal(res.success, true);
+        assert.equal(res.data.response_id, 'e0058d8f-6328-4bc7-94b9-ac59754cc079');
+        assert.equal(res.data.chatId, '49a5a09b-4b0f-4288-affa-b2cc75253f4d');
+        assert.equal(res.data.choices[0].message.content, 'Chào anh yêu!');
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+check('routes.js & chat.js wiring connects sessionStore, delta prompt, and stale-chat fallback', () => {
+    const routesSrc = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
+    const chatSrc = fs.readFileSync(new URL('../../src/api/chat.js', import.meta.url), 'utf8');
+    assert.ok(routesSrc.includes('sessionStore.plan('));
+    assert.ok(routesSrc.includes('buildContinuationDeltaPrompt('));
+    assert.ok(routesSrc.includes('sessionStore.commit('));
+    assert.ok(routesSrc.includes('sessionStore.fail('));
+    assert.ok(chatSrc.includes('isStaleChatOrParentError('));
+    assert.ok(chatSrc.includes('response.data.parentId = response.data.response_id || null;'));
+});
+
+// ---------------------------------------------------------------------------------
+// Review findings (qwen_findings_patch.py)
+// ---------------------------------------------------------------------------------
+console.log('\nReview findings:');
+
+const mkPlanCommit = (store, { messages, convId = '', clientKey = 'ck', chatId, responseId, assistant = 'ok', ...rest }) => {
+    const plan = store.plan({ messages, clientKey, convId, ...rest });
+    if (plan.kind === 'continue' || plan.kind === 'fork') store.beginTurn(plan);
+    return { plan, commit: (extra = {}) => store.commit(plan, { chatId, responseId, assistantContent: assistant, proxyCreated: true, ...extra }) };
+};
+
+check('#3 _put never evicts an inFlight session and commit-updates do not dedupe siblings', () => {
+    const evicted = [];
+    const store = new SessionStore({ onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    const m1 = [{ role: 'system', content: 'S' }, { role: 'user', content: 'q1' }];
+    // conversation c1: session A on chat X
+    const a1 = mkPlanCommit(store, { messages: m1, convId: 'c1', chatId: 'X', responseId: 'rX1' });
+    a1.commit();
+    const m2 = [...m1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q2' }];
+    // turn A2 starts on X (inFlight)...
+    const a2 = mkPlanCommit(store, { messages: m2, convId: 'c1', chatId: 'X', responseId: 'rX2' });
+    assert.equal(a2.plan.kind, 'continue');
+    assert.equal(a2.plan.session.inFlight, true);
+    // ...while a concurrent request B of the same conversation (X is busy) starts a new chat Y and finishes first.
+    const b = mkPlanCommit(store, { messages: m2, convId: 'c1', chatId: 'Y', responseId: 'rY1' });
+    assert.equal(b.plan.kind, 'new');
+    b.commit();
+    assert.deepEqual(evicted, [], 'B committing must not evict the running session A (chat X)');
+    // A commits afterwards: it updates its own pool entry and must not evict B's chat Y.
+    const ca = a2.commit();
+    assert.equal(ca.committed, true);
+    assert.equal(ca.session.chatId, 'X');
+    assert.deepEqual(evicted, [], 'A committing must not evict B (chat Y)');
+    assert.equal(store.pool.size, 2);
+});
+
+check('max_sessions evicts one-shot (turns<=1) sessions first and never the inFlight or the new one', () => {
+    const evicted = [];
+    const store = new SessionStore({ maxSessions: 3, onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    const long = [{ role: 'user', content: 'real conversation' }];
+    const l1 = mkPlanCommit(store, { messages: long, clientKey: 'k1', chatId: 'REAL', responseId: 'r1' });
+    l1.commit();
+    const long2 = [...long, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'again' }];
+    mkPlanCommit(store, { messages: long2, clientKey: 'k1', chatId: 'REAL', responseId: 'r2' }).commit(); // turns = 2
+    for (const [i, id] of ['T1', 'T2', 'T3'].entries()) {
+        mkPlanCommit(store, { messages: [{ role: 'user', content: `title ${i}` }], clientKey: `t${i}`, chatId: id, responseId: `rt${i}` }).commit();
+    }
+    // pool had REAL + T1 + T2, T3 pushed T1 out (oldest one-shot), the real conversation survived
+    assert.deepEqual(evicted.map(e => e[0]), ['T1']);
+    assert.ok([...store.pool.values()].some(s => s.chatId === 'REAL'));
+});
+
+check('maxTurns rotation releases the spent session; 0 means unlimited', () => {
+    const evicted = [];
+    const store = new SessionStore({ maxTurns: 2, onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    let msgs = [{ role: 'user', content: 'q1' }];
+    mkPlanCommit(store, { messages: msgs, chatId: 'X', responseId: 'r1' }).commit();
+    msgs = [...msgs, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q2' }];
+    mkPlanCommit(store, { messages: msgs, chatId: 'X', responseId: 'r2' }).commit(); // turns = 2 = maxTurns
+    store.prune();
+    assert.deepEqual(evicted, [['X', 'max_turns']]);
+
+    const unlimited = new SessionStore({ maxTurns: 0, maxSessions: 0, idleTtlMs: 0 });
+    assert.equal(unlimited.maxTurns, 0);
+    assert.equal(unlimited.maxSessions, 0);
+    assert.equal(unlimited.idleTtlMs, 0);
+});
+
+check('forgetChat purges response mappings + idle sessions; drain releases all sessions', () => {
+    const evicted = [];
+    const store = new SessionStore({ onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    mkPlanCommit(store, { messages: [{ role: 'user', content: 'a' }], clientKey: 'a', chatId: 'A', responseId: 'rA' }).commit();
+    mkPlanCommit(store, { messages: [{ role: 'user', content: 'b' }], clientKey: 'b', chatId: 'B', responseId: 'rB' }).commit();
+    assert.equal(store.getChatIdByResponseId('rA'), 'A');
+    store.forgetChat('A');
+    assert.equal(store.getChatIdByResponseId('rA'), null);
+    assert.equal([...store.pool.values()].some(s => s.chatId === 'A'), false);
+    assert.equal(store.drain('shutdown'), 1);
+    assert.deepEqual(evicted, [['B', 'shutdown']]);
+    assert.equal(store.pool.size, 0);
+    assert.equal(store.responseToChat.size, 0);
+});
+
+check('#1/#5/#6 turnChatOwnership: abort keeps session+chat; ownership follows the chat really used', () => {
+    const planWithSession = { session: { sid: 's' }, chatId: 'X' };
+    // abort on a continued turn: session retained, chat must be kept
+    let o = turnChatOwnership({ explicitChatId: null, result: { error: 'Client disconnected', aborted: true, chatId: 'X' }, plan: planWithSession });
+    assert.deepEqual([o.sentToQwen, o.retained, o.keepOnFailure], [false, true, true]);
+    // abort on turn 1 (no session): nothing to retain, chat is deletable
+    o = turnChatOwnership({ explicitChatId: null, result: { error: 'x', aborted: true, chatId: 'N' }, plan: { session: null, chatId: null } });
+    assert.deepEqual([o.retained, o.keepOnFailure], [false, false]);
+    // abort whose chat is a retry-created chat (not the session's chat): deletable
+    o = turnChatOwnership({ explicitChatId: null, result: { error: 'x', aborted: true, chatId: 'RETRY' }, plan: planWithSession });
+    assert.deepEqual([o.retained, o.keepOnFailure], [false, false]);
+    // 401 / 429 / quota leave the session intact; a plain 500 drops it
+    for (const result of [{ status: 401, chatId: 'X' }, { status: 429, chatId: 'X' }, { quotaLimited: true, chatId: 'X' }]) {
+        o = turnChatOwnership({ result: { error: 'e', ...result }, plan: planWithSession });
+        assert.deepEqual([o.sentToQwen, o.retained], [false, true]);
+    }
+    o = turnChatOwnership({ result: { error: 'boom', status: 500, chatId: 'X' }, plan: planWithSession });
+    assert.deepEqual([o.sentToQwen, o.retained, o.keepOnFailure], [true, false, false]);
+    // ownership: only the chat the client supplied is the client's
+    assert.equal(turnChatOwnership({ explicitChatId: 'A', result: { chatId: 'A' } }).usedClientChat, true);          // continued / precreated
+    assert.equal(turnChatOwnership({ explicitChatId: 'A', result: { chatId: 'B' } }).usedClientChat, false);          // restart fallback -> proxy chat B
+    assert.equal(turnChatOwnership({ explicitChatId: 'A', result: { chatId: 'RETRY' } }).usedClientChat, false);      // fresh-chat retry
+    assert.equal(turnChatOwnership({ explicitChatId: null, result: { chatId: 'N' } }).usedClientChat, false);
+    // the precreated chat of the client is kept when turn 1 fails (as before the session feature)
+    o = turnChatOwnership({ explicitChatId: 'PRE', result: { error: 'boom', chatId: 'PRE' }, plan: { session: null, chatId: 'PRE', precreatedChat: true } });
+    assert.equal(o.keepOnFailure, true);
+});
+
+check('#13 ctxHash includes the model (empty model keeps the legacy value); changing model starts a new chat', () => {
+    assert.equal(ctxHash(TOOLS, 't2t', ''), ctxHash(TOOLS, 't2t'));
+    assert.notEqual(ctxHash(TOOLS, 't2t', 'qwen3.7-plus'), ctxHash(TOOLS, 't2t', 'qwen3.8-max'));
+    const store = new SessionStore();
+    const m1 = [{ role: 'user', content: 'q1' }];
+    mkPlanCommit(store, { messages: m1, chatId: 'X', responseId: 'r1', model: 'qwen3.7-plus', tools: TOOLS }).commit();
+    const m2 = [...m1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q2' }];
+    assert.equal(store.plan({ messages: m2, clientKey: 'ck', tools: TOOLS, model: 'qwen3.7-plus' }).kind, 'continue');
+    assert.equal(store.plan({ messages: m2, clientKey: 'ck', tools: TOOLS, model: 'qwen3.8-max' }).kind, 'new');
+});
+
+check('#16 unscoped: fingerprint veto needs >1 candidate; diag explains divergence', () => {
+    const base = [{ role: 'system', content: 'S' }, { role: 'user', content: 'hi' }];
+    // single candidate + reformatted assistant text -> still continues (relaxed)
+    const one = new SessionStore();
+    mkPlanCommit(one, { messages: base, chatId: 'X', responseId: 'r1', assistant: 'Hello' }).commit();
+    const reformatted = [...base, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'next' }];
+    const p1 = one.plan({ messages: reformatted, clientKey: 'ck' });
+    assert.equal(p1.kind, 'continue');
+    assert.equal(p1.reason, 'history_match');
+    assert.equal(p1.relaxed, true);
+
+    // two candidates sharing the prefix: the matching assistant text wins, a non-matching one is vetoed
+    const two = new SessionStore();
+    mkPlanCommit(two, { messages: base, chatId: 'A', responseId: 'rA', assistant: 'A1' }).commit();
+    mkPlanCommit(two, { messages: base, chatId: 'B', responseId: 'rB', assistant: 'B1' }).commit();
+    const asA = [...base, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'next' }];
+    const pa = two.plan({ messages: asA, clientKey: 'ck' });
+    assert.equal(pa.kind, 'continue');
+    assert.equal(pa.chatId, 'A');
+    const none = [...base, { role: 'assistant', content: 'Z9' }, { role: 'user', content: 'next' }];
+    const pn = two.plan({ messages: none, clientKey: 'ck' });
+    assert.equal(pn.kind, 'new');
+    assert.equal(pn.reason, 'no_session');
+    assert.ok(Array.isArray(pn.diag?.vetoed) && pn.diag.vetoed.length === 2);
+    assert.equal(pn.diag.vetoed[0].role, 'assistant');
+
+    // history_diverged reports where it diverged
+    const div = new SessionStore();
+    const d1 = [{ role: 'user', content: 'q1' }];
+    mkPlanCommit(div, { messages: d1, convId: 'c', chatId: 'X', responseId: 'r1' }).commit();
+    const dm = [...d1, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q2' }];
+    mkPlanCommit(div, { messages: dm, convId: 'c', chatId: 'X', responseId: 'r2' }).commit();
+    const bad = [{ role: 'user', content: 'q1 [reminder injected]' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q2' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'q3' }];
+    const pd = div.plan({ messages: bad, clientKey: 'ck', convId: 'c' });
+    assert.equal(pd.kind, 'new');
+    assert.match(pd.reason, /^history_diverged@0\//);
+    assert.equal(pd.diag.lcp, 0);
+    assert.equal(pd.diag.incomingRole, 'user');
+    assert.match(pd.diag.incomingPreview, /reminder injected/);
+});
+
+check('#11 delta prompt does not repeat system messages or the tool_choice instruction', () => {
+    const history = [{ role: 'system', content: 'SYS' }, { role: 'user', content: 'q1' }, { role: 'assistant', content: 'a1' }];
+    const messages = [...history, { role: 'system', content: 'late reminder' }, { role: 'user', content: 'q2' }];
+    const built = buildContinuationDeltaPrompt(messages, history.length, { tools: TOOLS, toolChoice: 'required' });
+    assert.equal(built.messageContent, 'q2');
+    assert.ok(!built.messageContent.includes('[System instruction]'));
+    assert.ok(!built.messageContent.includes('IMPORTANT'));
+    // the instruction still reaches Qwen exactly once, through system_message
+    const sys = splitQwenToolPrompt(messages.filter(m => m.role === 'system'), TOOLS, 'required').systemMessage;
+    assert.equal(sys.split('You MUST call at least one tool').length - 1, 1);
+});
+
+check('#12 a bare 404 is a weak stale signal (one fresh-chat retry); explicit wording is strong', () => {
+    assert.equal(isWeakStaleChatSignal({ status: 404, error: 'Not Found' }), true);
+    assert.equal(isWeakStaleChatSignal({ status: 404 }), true);
+    assert.equal(isWeakStaleChatSignal({ status: 404, error: 'The chat does not exist' }), false);
+    assert.equal(isWeakStaleChatSignal({ errorBody: '{"data":{"code":"chat_not_exist"}}' }), false);
+    assert.equal(isWeakStaleChatSignal({ status: 500, error: 'boom' }), false);
+    assert.equal(isWeakStaleChatSignal({ status: 404, error: 'Model not found' }), false);
+});
+
+check('static wiring of the review fixes (routes.js / chat.js / index.js / config.js)', () => {
+    const read = rel => fs.readFileSync(new URL(`../../${rel}`, import.meta.url), 'utf8');
+    const routesSrc = read('src/api/routes.js');
+    const chatSrc = read('src/api/chat.js');
+    const indexSrc = read('index.js');
+    const configSrc = read('src/config.js');
+    assert.ok(routesSrc.includes('turnChatOwnership('), 'finalizeTurn uses turnChatOwnership');
+    assert.ok(routesSrc.includes('keepChat: own.keepOnFailure'));
+    assert.ok(routesSrc.includes('proxyCreated: !own.usedClientChat'));
+    assert.ok(routesSrc.includes('sessionPlan && !turnCommitted'));
+    assert.ok(routesSrc.includes('sessionPlan && !turnCommitted && !turnFinalized'), 'catch must not re-fail a session finalizeTurn already settled');
+    assert.ok(routesSrc.includes('model: planModel'), 'plan() hashes the resolved model, not the raw request value');
+    assert.ok(routesSrc.includes("promptText: isContinueOrFork ? ''"));
+    assert.ok(routesSrc.includes('allowUnscoped: SESSION_ALLOW_UNSCOPED'));
+    assert.ok(routesSrc.includes('sessionStore.startPruneTimer()'));
+    assert.ok(!/deleteChatV2\(session\.chatId\)/.test(routesSrc), 'evict handler goes through deleteQwenChatOnce');
+    assert.ok(chatSrc.includes('if (chatId && options.chatCreatedHere) deleteChatV2(chatId)'));
+    assert.ok(!chatSrc.includes('!options.keepChat'));
+    assert.ok(chatSrc.includes('isWeakStaleChatSignal(response)'));
+    assert.ok(indexSrc.includes('drainSessionChats('));
+    assert.ok(indexSrc.indexOf('drainSessionChats(') < indexSrc.indexOf('shutdownBrowser(), new Promise'));
+    assert.ok(configSrc.includes('SESSION_ALLOW_UNSCOPED'));
+});
+
+console.log(`\nchecks: ${checks}`);
+console.log('PASS');

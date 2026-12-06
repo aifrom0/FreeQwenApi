@@ -3,7 +3,7 @@ import express from 'express';
 import bodyParser from 'body-parser';
 
 import { initBrowser, shutdownBrowser } from './src/browser/browser.js';
-import apiRoutes from './src/api/routes.js';
+import apiRoutes, { drainSessionChats } from './src/api/routes.js';
 import { getAvailableModelsFromFile, getApiKeys } from './src/api/chat.js';
 import { syncModels } from './scripts/core/sync_models.js';
 import { logHttpRequest, logInfo, logError, logWarn } from './src/logger/index.js';
@@ -90,6 +90,12 @@ async function handleShutdown(codeOrSignal) {
     if (shuttingDown) process.exit(exitCode || 1); // second Ctrl+C / error while closing: leave now
     shuttingDown = true;
     logInfo('\nShutdown signal received. Closing browser...');
+    // Release session chats while the browser is still up (deleting goes through it); bounded wait.
+    try {
+        await drainSessionChats(4000);
+    } catch (error) {
+        logWarn(`Session drain failed: ${error?.message || error}`);
+    }
     // A hung browser disconnect must not keep a dying process alive.
     await Promise.race([shutdownBrowser(), new Promise(resolve => setTimeout(resolve, 5000))]);
     logInfo('Shutting down.');

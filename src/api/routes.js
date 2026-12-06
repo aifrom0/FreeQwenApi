@@ -7,7 +7,7 @@ import { resolveRequestedModel } from './modelMapping.js';
 import { getStsToken, uploadFileToQwen, prepareOpenAIImages, assembleSplitHistoryOutcome } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
-import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE } from '../config.js';
+import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE, USE_RESPONSE_ID_PARENT, SESSION_FORK_ON_REWIND, SESSION_ALLOW_UNSCOPED } from '../config.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -16,7 +16,8 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, buildContinuationDeltaPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { sessionStore, turnChatOwnership } from './sessionStore.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -253,6 +254,51 @@ function isOpenWebUiMetaRequest(messages) {
 // via ALLOW_UNSCOPED_SESSION_CHAT_RESTORE=true.
 const sessionToChatMap = new Map(); // session-key -> {chatId, parentId, timestamp}
 
+// Every Qwen chat delete goes through here. The session evict handler and the per-request cleanup can
+// target the same chat (a failed turn drops its session AND runs the cleanup); the second DELETE would
+// only produce a spurious "delete returned false" warning. Resolves `null` for such a duplicate.
+const recentlyDeletedChats = new Map(); // chatId -> timestamp
+const pendingChatDeletes = new Set();   // in-flight deletes, awaited by drainSessionChats()
+const DELETE_DEDUPE_MS = 10 * 60_000;
+
+function deleteQwenChatOnce(chatId) {
+    if (!chatId) return Promise.resolve(false);
+    const now = Date.now();
+    for (const [id, ts] of recentlyDeletedChats) {
+        if (now - ts > DELETE_DEDUPE_MS) recentlyDeletedChats.delete(id);
+    }
+    if (recentlyDeletedChats.has(chatId)) {
+        logDebug(`[chat-cleanup] ${chatId} already deleted, skipping duplicate delete`);
+        return Promise.resolve(null);
+    }
+    recentlyDeletedChats.set(chatId, now);
+    // A dead chat must not stay reachable through response-id mappings or idle sessions.
+    sessionStore.forgetChat(chatId);
+    const p = Promise.resolve()
+        .then(() => deleteChatV2(chatId))
+        .then(
+            (ok) => { if (!ok) recentlyDeletedChats.delete(chatId); return ok; },
+            (error) => { recentlyDeletedChats.delete(chatId); throw error; }
+        )
+        .finally(() => pendingChatDeletes.delete(p));
+    pendingChatDeletes.add(p);
+    return p;
+}
+
+// Called from index.js on shutdown BEFORE the browser is closed (deleting goes through the browser):
+// releases every session so that its proxy-created chat is deleted instead of left behind.
+export async function drainSessionChats(timeoutMs = 4000) {
+    const released = sessionStore.drain('shutdown');
+    if (released > 0) logInfo(`[session] shutdown: released ${released} session(s)`);
+    if (pendingChatDeletes.size === 0) return;
+    let timer;
+    await Promise.race([
+        Promise.allSettled([...pendingChatDeletes]),
+        new Promise(resolve => { timer = setTimeout(resolve, timeoutMs); })
+    ]);
+    clearTimeout(timer);
+}
+
 // One-shot chats (without conversation_id) are deleted from Qwen history:
 // failed/empty - always (mode "failed"), successful - only with AUTO_DELETE_CHATS=all.
 function cleanupEphemeralChat(result, requestContext = {}) {
@@ -284,8 +330,9 @@ function cleanupEphemeralChat(result, requestContext = {}) {
     }
 
     logInfo(`[chat-cleanup] delete ${JSON.stringify({ ...base, reason: failed ? 'failed_or_empty' : 'mode_all' })}`);
-    deleteChatV2(qwenChatId)
+    deleteQwenChatOnce(qwenChatId)
         .then((ok) => {
+            if (ok === null) return;
             if (ok) logInfo(`[chat-cleanup] deleted ${JSON.stringify({ qwenChatId, model: model || null })}`);
             else logWarn(`[chat-cleanup] delete returned false ${JSON.stringify({ qwenChatId, model: model || null })}`);
         })
@@ -312,8 +359,21 @@ function withoutDoomedChatIds(response, result, context) {
     delete safe.parentId;
     delete safe.x_qwen_chat_id;
     delete safe.x_qwen_parent_id;
+    delete safe.response_id;
     return safe;
 }
+
+if (AUTO_DELETE_CHATS) {
+    sessionStore.setEvictHandler((session, reason) => {
+        if (!session?.proxyCreated || session?.hadExplicitChatId || !session?.chatId) return;
+        logInfo(`[chat-cleanup] session evicted (${reason}): deleting ${session.chatId}`);
+        deleteQwenChatOnce(session.chatId).catch((error) => {
+            logWarn(`[chat-cleanup] evict delete failed for ${session.chatId}: ${error?.message || String(error)}`);
+        });
+    });
+}
+// Expire idle/spent sessions even when no request arrives (otherwise chats linger until the next plan()).
+sessionStore.startPruneTimer();
 
 function getSessionKey(req) {
     // Create a unique session key based on IP and User-Agent
@@ -727,9 +787,10 @@ function buildOpenAIToolResponse(result, mappedModel, toolCalls, cleanText = '',
         }],
         usage,
         chatId: result.chatId,
-        parentId: result.parentId || result.response_id,
+        parentId: result.parentId || result.response_id || null,
+        response_id: result.response_id || result.parentId || null,
         x_qwen_chat_id: result.chatId,
-        x_qwen_parent_id: result.parentId || result.response_id
+        x_qwen_parent_id: result.parentId || result.response_id || null
     };
 }
 
@@ -789,7 +850,12 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
     res.write('data: ' + JSON.stringify({
         ...base,
         choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
-        usage
+        usage,
+        ...(options.survived ? {
+            x_qwen_chat_id: result.chatId,
+            x_qwen_parent_id: result.parentId || result.response_id || null,
+            response_id: result.response_id || result.parentId || null
+        } : {})
     }) + '\n\n');
     res.write('data: [DONE]\n\n');
     res.end();
@@ -894,6 +960,15 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             let systemMessage = null;
             let allMessages = messages; // Preserve full history
             const isMeta = isOpenWebUiMetaRequest(messages);
+            let effectiveParentId = normalizeIdValue(parentId) || extractParentHint(req);
+            let effectiveChatId = normalizeIdValue(chatId);
+            if (!effectiveChatId && effectiveParentId) {
+                effectiveChatId = sessionStore.getChatIdByResponseId(effectiveParentId);
+            }
+            if (effectiveChatId && !effectiveParentId && Array.isArray(messages) && messages.length > 1) {
+                // Cannot determine responseId for multi-turn continuation -> start new chat with full history
+                effectiveChatId = null;
+            }
 
             if (messages && Array.isArray(messages)) {
                 const parsed = parseOpenAIMessages(messages);
@@ -909,8 +984,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             if (systemMessage) {
                 logInfo(`System message: ${systemMessage.substring(0, 50)}${systemMessage.length > 50 ? '...' : ''}`);
             }
-            if (chatId && !isMeta) {
-                logInfo(`Using chatId: ${chatId}, parentId: ${parentId || 'null'}`);
+            if (effectiveChatId && !isMeta) {
+                logInfo(`Using chatId: ${effectiveChatId}, parentId: ${effectiveParentId || 'null'}`);
             } else if (isMeta) {
                 logDebug('OpenWebUI meta-request: using separate chat (no history link)');
             }
@@ -936,7 +1011,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             const hasUserTurn = Array.isArray(messages) && messages.some(m => m?.role === 'user');
             // Meta requests get a separate new chat (sendMessage below gets null), so every
             // "is there an existing Qwen chat" decision must use the same value.
-            const knownChatId = isMeta ? null : chatId;
+            const knownChatId = isMeta ? null : effectiveChatId;
             const turns = hasUserTurn ? cloneMessages(messages)
                 : Array.isArray(message) ? [{ role: 'user', content: [...message] }] : null;
             let files = null;
@@ -1031,8 +1106,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     const result = await sendMessage(
                         messageContent,
                         mappedModel,
-                        isMeta ? null : chatId,
-                        isMeta ? null : parentId,
+                        isMeta ? null : effectiveChatId,
+                        isMeta ? null : effectiveParentId,
                         files,
                         null,
                         null,
@@ -1058,6 +1133,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
 
                     if (!hasStreamedReasoning && result?.choices?.[0]?.message?.reasoning_content) {
                         reasoningCallback(result.choices[0].message.reasoning_content);
+                    }
+                    if (!result?.error && result?.chatId && result?.response_id && !isMeta) {
+                        sessionStore.recordResponseId(result.response_id, result.chatId);
                     }
 
                     if (result.error) {
@@ -1123,13 +1201,16 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             }
 
-            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : chatId, isMeta ? null : parentId, files, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true, 0, null, {
+            const result = await sendMessage(messageContent, mappedModel, isMeta ? null : effectiveChatId, isMeta ? null : effectiveParentId, files, null, null, systemMessage, chatType || 't2t', size || null, waitForCompletion ?? true, 0, null, {
                 ...reasoningOptionsFromEffort(req.body?.reasoning_effort),
                 freshChatMessage,
                 prepareFreshChat,
                 tokenObj: attachmentTokenObj,
                 signal
             });
+            if (!result?.error && result?.chatId && result?.response_id && !isMeta) {
+                sessionStore.recordResponseId(result.response_id, result.chatId);
+            }
 
             if (result.choices && result.choices[0] && result.choices[0].message) {
                 const responseLength = result.choices[0].message.content ? result.choices[0].message.content.length : 0;
@@ -1345,52 +1426,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
 
             const isMeta = isOpenWebUiMetaRequest(messages);
 
-            // Use provided chatId OR restore from session
-            let effectiveChatId = explicitChatId;
-            let effectiveParentId = explicitParentId;
-
-            if (forceNewChat && !explicitChatId && !isMeta) {
-                effectiveChatId = `chat_${crypto.randomBytes(8).toString('hex')}`;
-                effectiveParentId = null;
-                logInfo(`Explicitly requested new chat (newChat/resetChat): ${effectiveChatId}`);
-            }
-
-            if (!effectiveChatId && !isMeta) {
-                if (conversationHint) {
-                    const scopedSession = forceNewChat ? null : getSavedChatId(req, conversationScope);
-                    if (scopedSession?.chatId) {
-                        effectiveChatId = scopedSession.chatId;
-                        if (!effectiveParentId && scopedSession.parentId) {
-                            effectiveParentId = scopedSession.parentId;
-                        }
-                        logInfo(`Restored scoped chatId from session: ${effectiveChatId}`);
-                    } else {
-                        effectiveChatId = buildInternalChatIdFromHint(conversationHint);
-                        logInfo(`Using client conversation-id key: ${effectiveChatId}`);
-                    }
-                } else if (ALLOW_UNSCOPED_SESSION_CHAT_RESTORE) {
-                    const savedSession = forceNewChat ? null : getSavedChatId(req);
-                    if (savedSession?.chatId) {
-                        effectiveChatId = savedSession.chatId;
-                        if (!effectiveParentId && savedSession.parentId) {
-                            effectiveParentId = savedSession.parentId;
-                        }
-                        logInfo(`Restored chatId from session: ${effectiveChatId}`);
-                    }
-
-                    if (!effectiveChatId) {
-                        const generatedId = generateChatIdFromHistory(messages);
-                        if (generatedId) {
-                            effectiveChatId = generatedId;
-                            logInfo(`Created new chatId for session: ${effectiveChatId}`);
-                        }
-                    }
-                } else {
-                    logDebug('chatId/conversation_id not provided, unscoped session fallback disabled');
-                }
-            }
-
-            // Extract system message if present
+            // Extract system message and tool config before session planning
             const systemMessage = extractSystemMessage(messages);
             const { combinedTools } = buildCombinedTools(tools, functions, tool_choice);
 
@@ -1402,18 +1438,112 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 return res.status(400).json({ error: { message: `tool_choice names an undeclared tool: "${forcedTool}"`, type: 'invalid_request_error' } });
             }
 
-            // A prompt carrying the whole transcript needs no Qwen-side memory:
-            // reusing a chat would duplicate the context on every turn.
-            const selfContained = hasTools || hasOpenAIToolState(messages);
-            if (selfContained && !explicitChatId) {
-                effectiveChatId = null;
-                effectiveParentId = null;
-            }
-            // Only chats that a later turn continues survive the cleanup.
-            const keepChat = !isMeta && Boolean(explicitChatId
-                ? !explicitChatId.startsWith('chat_')
-                : effectiveChatId && (conversationScope || ALLOW_UNSCOPED_SESSION_CHAT_RESTORE));
+            const realExplicitChatId = resolveQwenChatId(explicitChatId);
+            const convId = conversationHint || (explicitChatId && explicitChatId.startsWith('chat_') ? explicitChatId : '');
+            const clientKey = getSessionKey(req);
 
+            let effectiveChatId = explicitChatId;
+            let effectiveParentId = explicitParentId;
+            let sessionPlan = null;
+            let isContinueOrFork = false;
+            let keepChat = false;
+
+            if (USE_RESPONSE_ID_PARENT) {
+                // Hash the RESOLVED model: alias <-> canonical or omitted <-> explicit-default between turns must not
+                // look like a model switch (which would start a new chat). Unresolvable names keep the raw value.
+                const planModel = resolveRequestedModel(model, DEFAULT_MODEL, getAvailableModelsFromFile()).model
+                    || (typeof model === 'string' ? model : '');
+                sessionPlan = sessionStore.plan({
+                    messages,
+                    tools: combinedTools,
+                    chatType: 't2t',
+                    explicitChatId: realExplicitChatId,
+                    explicitParentId,
+                    convId,
+                    clientKey,
+                    forceNewChat,
+                    isMeta,
+                    enabled: USE_RESPONSE_ID_PARENT,
+                    allowFork: SESSION_FORK_ON_REWIND,
+                    allowUnscoped: SESSION_ALLOW_UNSCOPED,
+                    model: planModel
+                });
+                isContinueOrFork = (sessionPlan.kind === 'continue' || sessionPlan.kind === 'fork')
+                    && Boolean(sessionPlan.chatId)
+                    && Boolean(sessionPlan.parentId);
+                if (!isContinueOrFork && !isMeta && sessionPlan.diag) {
+                    // Hash-sensitivity diagnostics: where the client's history stopped matching, so a silently
+                    // unusable session (reformatted turn, injected reminder) is visible in the log.
+                    logInfo(`[session] new chat reason=${sessionPlan.reason} diag=${JSON.stringify(sessionPlan.diag)}`);
+                } else if (isContinueOrFork && sessionPlan.relaxed) {
+                    logInfo(`[session] continued with a reformatted assistant turn (single candidate, fingerprint veto relaxed) chat=${String(sessionPlan.chatId).slice(0, 8)}`);
+                }
+                if (isContinueOrFork) {
+                    effectiveChatId = sessionPlan.chatId;
+                    effectiveParentId = sessionPlan.parentId;
+                    sessionStore.beginTurn(sessionPlan);
+                } else {
+                    effectiveChatId = sessionPlan.precreatedChat ? sessionPlan.chatId : null;
+                    effectiveParentId = null;
+                }
+                keepChat = !isMeta && (Boolean(realExplicitChatId) || USE_RESPONSE_ID_PARENT);
+            } else {
+                // Legacy session restoration (when USE_RESPONSE_ID_PARENT is explicitly disabled)
+                if (forceNewChat && !explicitChatId && !isMeta) {
+                    effectiveChatId = `chat_${crypto.randomBytes(8).toString('hex')}`;
+                    effectiveParentId = null;
+                    logInfo(`Explicitly requested new chat (newChat/resetChat): ${effectiveChatId}`);
+                }
+
+                if (!effectiveChatId && !isMeta) {
+                    if (conversationHint) {
+                        const scopedSession = forceNewChat ? null : getSavedChatId(req, conversationScope);
+                        if (scopedSession?.chatId) {
+                            effectiveChatId = scopedSession.chatId;
+                            if (!effectiveParentId && scopedSession.parentId) {
+                                effectiveParentId = scopedSession.parentId;
+                            }
+                            logInfo(`Restored scoped chatId from session: ${effectiveChatId}`);
+                        } else {
+                            effectiveChatId = buildInternalChatIdFromHint(conversationHint);
+                            logInfo(`Using client conversation-id key: ${effectiveChatId}`);
+                        }
+                    } else if (ALLOW_UNSCOPED_SESSION_CHAT_RESTORE) {
+                        const savedSession = forceNewChat ? null : getSavedChatId(req);
+                        if (savedSession?.chatId) {
+                            effectiveChatId = savedSession.chatId;
+                            if (!effectiveParentId && savedSession.parentId) {
+                                effectiveParentId = savedSession.parentId;
+                            }
+                            logInfo(`Restored chatId from session: ${effectiveChatId}`);
+                        }
+
+                        if (!effectiveChatId) {
+                            const generatedId = generateChatIdFromHistory(messages);
+                            if (generatedId) {
+                                effectiveChatId = generatedId;
+                                logInfo(`Created new chatId for session: ${effectiveChatId}`);
+                            }
+                        }
+                    } else {
+                        logDebug('chatId/conversation_id not provided, unscoped session fallback disabled');
+                    }
+                }
+
+                // A prompt carrying the whole transcript needs no Qwen-side memory:
+                // reusing a chat would duplicate the context on every turn.
+                const selfContained = hasTools || hasOpenAIToolState(messages);
+                if (selfContained && !explicitChatId) {
+                    effectiveChatId = null;
+                    effectiveParentId = null;
+                }
+                // Only chats that a later turn continues survive the cleanup.
+                keepChat = !isMeta && Boolean(explicitChatId
+                    ? !explicitChatId.startsWith('chat_')
+                    : effectiveChatId && (conversationScope || ALLOW_UNSCOPED_SESSION_CHAT_RESTORE));
+            }
+
+            try {
             // Upload OpenAI image_url / file parts to Qwen OSS and move them into
             // messages[].files - the shape Qwen Web actually understands.
             // When creating a brand-new Qwen chat (e.g. stateless or tool-calling
@@ -1421,11 +1551,28 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             let imageFiles = [];
             let imageFileEntries = [];
             let attachmentTokenObj = null;
-            const isNewQwenChat = isMeta || !resolveQwenChatId(effectiveChatId);
+            const isNewQwenChat = isMeta || !resolveQwenChatId(effectiveChatId) || (USE_RESPONSE_ID_PARENT && !effectiveParentId);
             // Continuing a Qwen chat uploads only this turn. Keep the untouched
             // input so a retry that must switch chats can re-attach everything.
             const originalMessages = isNewQwenChat ? null : cloneMessages(messages);
-            if (Array.isArray(messages)) {
+            let deltaMessages = null;
+            if (isContinueOrFork) {
+                deltaMessages = cloneMessages(messages.slice(sessionPlan.baseN));
+                const preparedImages = await prepareOpenAIImages(deltaMessages, { includeHistory: true, signal });
+                if (preparedImages.aborted || signal.aborted) {
+                    sessionStore.fail(sessionPlan, 'client_aborted', { sentToQwen: false });
+                    logInfo('Client disconnected during attachment upload; nothing sent to Qwen');
+                    return res.end();
+                }
+                if (preparedImages.error) {
+                    sessionStore.fail(sessionPlan, preparedImages.error, { sentToQwen: false });
+                    return res.status(400).json({ error: { message: preparedImages.error, type: 'invalid_request_error' } });
+                }
+                imageFiles = preparedImages.files || [];
+                imageFileEntries = preparedImages.fileEntries || [];
+                attachmentTokenObj = preparedImages.tokenObj || null;
+                if (imageFiles.length) logInfo(`Prepared ${imageFiles.length} delta attachment(s) for Qwen`);
+            } else if (Array.isArray(messages)) {
                 const preparedImages = await prepareOpenAIImages(messages, { includeHistory: isNewQwenChat, signal });
                 if (preparedImages.aborted || signal.aborted) {
                     logInfo('Client disconnected during attachment upload; nothing sent to Qwen');
@@ -1449,7 +1596,28 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             let historyFiles = [];
             let files = imageFiles;
             let toolAwareSystemMessage = null;
-            if (hasTools) {
+            if (isContinueOrFork) {
+                const deltaBuilt = buildContinuationDeltaPrompt(messages, sessionPlan.baseN, {
+                    deltaMessages,
+                    tools: combinedTools,
+                    toolChoice: tool_choice
+                });
+                messageContent = deltaBuilt.messageContent;
+                const deltaClientFiles = hasTools
+                    ? []
+                    : deltaMessages.filter(m => m?.role === 'user').flatMap(m => m.files || []);
+                const uniqueDeltaClientFiles = [...new Map(deltaClientFiles.map(f => [f?.id || f?.url || f, f])).values()];
+                files = [...uniqueDeltaClientFiles, ...imageFiles];
+                if (!messageContent && files.length === 0) {
+                    sessionStore.fail(sessionPlan, 'empty_delta', { sentToQwen: false });
+                    logError('No user messages in request');
+                    return res.status(400).json({ error: 'No user messages in request' });
+                }
+                toolAwareSystemMessage = hasTools
+                    ? splitQwenToolPrompt(messages.filter(isSystemRole), combinedTools, tool_choice).systemMessage
+                    : systemMessage;
+                logInfo(`[session] ${sessionPlan.kind} chat=${effectiveChatId.slice(0, 8)} parent=${effectiveParentId.slice(0, 8)} baseN=${sessionPlan.baseN}/${messages.length} reason=${sessionPlan.reason}`);
+            } else if (hasTools) {
                 const split = splitQwenToolPrompt(messages, combinedTools, tool_choice, { splitHistory });
                 if (!split.messageContent && files.length === 0) {
                     logError('No user messages in request');
@@ -1499,6 +1667,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     messageContent = stringifyOpenAIContent(messageContent);
                 }
             }
+            if (!isContinueOrFork && sessionPlan) {
+                logInfo(`[session] new reason=${sessionPlan.reason} msgs=${messages.length}`);
+            }
             if (historyMessage) {
                 logInfo(`[history-split] history_chars=${historyMessage.length} current_chars=${String(messageContent || '').length} history_files=${historyFiles.length} current_files=${files.length}`);
             }
@@ -1539,6 +1710,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             }
             if (!resolvedModel.model) {
+                if (sessionPlan) sessionStore.fail(sessionPlan, 'unsupported_model', { sentToQwen: false });
                 logWarn(`[model-resolve] unsupported ${JSON.stringify({ requested: model, reason: resolvedModel.reason, endpoint: '/api/chat/completions' })}`);
                 return res.status(400).json({ error: { message: `Model "${model}" is not supported by this proxy.`, type: 'invalid_request_error', code: 'model_not_supported' } });
             }
@@ -1564,12 +1736,75 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 + (typeof toolAwareSystemMessage === 'string' ? toolAwareSystemMessage.length : 0);
             logInfo(`[prompt-size] chars=${promptChars}${MAX_PROMPT_CHARS ? ` limit=${MAX_PROMPT_CHARS}` : ''}`);
             if (MAX_PROMPT_CHARS > 0 && promptChars > MAX_PROMPT_CHARS) {
+                if (sessionPlan) sessionStore.fail(sessionPlan, 'context_length_exceeded', { sentToQwen: false });
                 logWarn(`[prompt-size] rejected: ${promptChars} chars > MAX_PROMPT_CHARS=${MAX_PROMPT_CHARS}`);
                 return res.status(400).json({ error: { message: `Prompt is ${promptChars} characters, above this proxy's limit of ${MAX_PROMPT_CHARS}. Compact or shorten the conversation.`, type: 'invalid_request_error', code: 'context_length_exceeded' } });
             }
 
+            // Set once the store accepted this turn: a later failure (e.g. writing the SSE stream throws) must
+            // not drop a session that already advanced to the new responseId.
+            let turnCommitted = false;
+            // Set once finalizeTurn has settled the session in the store (kept or dropped). The catch below must
+            // not re-fail a session that finalizeTurn deliberately retained (abort/401/429) when writing the
+            // error to the client throws synchronously.
+            let turnFinalized = false;
+
+            const finalizeTurn = (result, { assistantContent = '', toolCalls = null, failedReason = null } = {}) => {
+                // Ownership follows the chat the turn REALLY ran in, not whether the request carried a chat_id:
+                // a fresh-chat retry or a restart fallback runs in a proxy-created chat.
+                const own = turnChatOwnership({ explicitChatId: realExplicitChatId, result, plan: sessionPlan });
+                const failed = Boolean(failedReason) || Boolean(result?.error);
+                if (failed) {
+                    // Failures that left the chat untouched (client abort, 401, 429/quota) keep the session; the
+                    // cleanup must then keep the chat too, or the next plan() continues into a deleted chat.
+                    if (sessionPlan) sessionStore.fail(sessionPlan, failedReason || result?.error, { sentToQwen: own.sentToQwen });
+                    turnFinalized = true;
+                    if (!own.retained) forgetSessionChat(req, conversationScope);
+                    const effResult = failedReason && !result?.error ? { ...result, error: failedReason } : result;
+                    cleanupEphemeralChat(effResult, {
+                        explicitChatId,
+                        effectiveChatId,
+                        isMeta,
+                        model: mappedModel,
+                        keepChat: own.keepOnFailure
+                    });
+                    return { survived: false, effectiveKeepChat: false };
+                }
+                let committed = false;
+                if (sessionPlan && !isMeta) {
+                    const c = sessionStore.commit(sessionPlan, {
+                        chatId: result.chatId,
+                        responseId: result.response_id,
+                        assistantContent,
+                        toolCalls,
+                        proxyCreated: !own.usedClientChat,
+                        hadExplicitChatId: own.usedClientChat
+                    });
+                    committed = Boolean(c?.committed);
+                    turnCommitted = committed;
+                    turnFinalized = true;
+                    if (!committed) {
+                        logWarn(`[session] skip commit (${c?.reason || 'missing_response_id'}): next turn will start new chat`);
+                    }
+                }
+                const effectiveKeepChat = keepChat && (own.usedClientChat || !sessionPlan || committed);
+                cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat: effectiveKeepChat });
+                // The legacy IP+UA map is only read when USE_RESPONSE_ID_PARENT is off.
+                if (!USE_RESPONSE_ID_PARENT && effectiveKeepChat && result.chatId && shouldPersistSessionContext(conversationScope)) {
+                    saveChatIdForSession(req, result.chatId, result.parentId, conversationScope);
+                }
+                return {
+                    survived: chatIdSurvivesCleanup(result, { keepChat: effectiveKeepChat, isMeta }),
+                    effectiveKeepChat
+                };
+            };
+
+            // A continued/forked turn only SENDS system + delta, but the model still reads the whole
+            // conversation. An empty promptText makes normalizeUsage() estimate from `messages` + tools, so
+            // prompt_tokens keeps growing with the conversation (the client's context meter / compaction)
+            // when upstream does not report input_tokens.
             const usageContext = {
-                promptText: [toolAwareSystemMessage, historyMessage, messageContent]
+                promptText: isContinueOrFork ? '' : [toolAwareSystemMessage, historyMessage, messageContent]
                     .filter(part => typeof part === 'string' && part.length > 0)
                     .join('\n\n'),
                 messages,
@@ -1670,22 +1905,20 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         }
                     );
 
-                    // Cleanup chat by configured policy (default all).
-                    cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat });
-                    if (result.error) forgetSessionChat(req, conversationScope);
-
                     let _captureCleanText = '';
                     let _captureDropped = [];
-                    if (captureToolCalls) {
+                    if (captureToolCalls && !result.error) {
                         const { calls: toolCalls, dropped, cleanText } = resolveToolCalls(result, combinedTools, tool_choice);
                         _captureCleanText = cleanText;
                         _captureDropped = dropped;
                         if (toolCalls.length > 0) {
                             if (dropped.length > 0) logWarn(`Tool call parse dropped: ${dropped.join('; ')}`);
+                            const { survived } = finalizeTurn(result, { assistantContent: cleanText, toolCalls });
                             const reasoning = result?.choices?.[0]?.message?.reasoning_content || '';
                             writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText, reasoning, {
                                 skipReasoning: hasStreamedReasoning,
-                                usageContext
+                                usageContext,
+                                survived
                             });
                             return;
                         }
@@ -1697,47 +1930,53 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         streamedReasoning = result.choices[0].message.reasoning_content;
                     }
 
-                    // Save chatId to session for subsequent requests
-                    if (keepChat && !result.error && result.chatId) {
-                        if (shouldPersistSessionContext(conversationScope)) {
-                            saveChatIdForSession(req, result.chatId, result.parentId, conversationScope);
-                        }
-                    }
+                    const missingRequiredTool = !result.error && captureToolCalls && (toolChoiceRequiresCall(tool_choice)
+                        || (_captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation) || _captureDropped.some(isHallucinatedToolResultDrop))));
 
+                    let survived = false;
                     if (result.error) {
+                        finalizeTurn(result, { failedReason: result.error });
                         writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, `Error: ${result.error}`, hasStreamedChunks || Boolean(result.quotaLimited), errorTypeForResult(result), errorCodeForResult(result));
-                    } else if (captureToolCalls && (toolChoiceRequiresCall(tool_choice)
-                        || (_captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation) || _captureDropped.some(isHallucinatedToolResultDrop))))) {
+                    } else if (missingRequiredTool) {
                         // The success path above returned, so no valid tool call survived the retry:
                         //  - tool_choice "required"/named demands a call and prose does not satisfy it
                         //    (an agent that gets text here stops without doing the work);
                         //  - or tool-call blocks were broken/rejected and no prose remains.
                         // Never dump raw ```tool_call fences to the client as finish_reason:"stop".
-                        writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, describeMissingToolCall(_captureDropped, tool_choice), hasStreamedChunks);
-                    } else if (!hasStreamedChunks && result.choices && result.choices[0] && result.choices[0].message && result.choices[0].message.content) {
-                        // Qwen returned JSON/normal response instead of SSE - send final as single chunk
-                        // When captureToolCalls is active, use cleanText (fence blocks stripped)
-                        // rather than raw content which includes the visible fence block.
-                        const content = captureToolCalls && _captureCleanText
-                            ? _captureCleanText
-                            : result.choices[0].message.content;
-                        logDebug(`JSON response content length: ${content.length}`);
-                        if (typeof streamingCallback === 'function') {
-                            streamingCallback(content);
-                        } else {
-                            streamedContent += content;
-                            writeSse({
-                                id: 'chatcmpl-stream',
-                                object: 'chat.completion.chunk',
-                                created: Math.floor(Date.now() / 1000),
-                                model: mappedModel || DEFAULT_MODEL,
-                                choices: [
-                                    { index: 0, delta: { content }, finish_reason: null }
-                                ]
-                            });
-                        }
+                        const missingMsg = describeMissingToolCall(_captureDropped, tool_choice);
+                        finalizeTurn(result, { failedReason: missingMsg });
+                        writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, missingMsg, hasStreamedChunks);
                     } else {
-                        logDebug(`Result structure: ${JSON.stringify(Object.keys(result))}`);
+                        const finalAssistantText = captureToolCalls && _captureCleanText
+                            ? _captureCleanText
+                            : (result?.choices?.[0]?.message?.content || streamedContent || '');
+                        ({ survived } = finalizeTurn(result, { assistantContent: finalAssistantText }));
+
+                        if (!hasStreamedChunks && result.choices && result.choices[0] && result.choices[0].message && result.choices[0].message.content) {
+                            // Qwen returned JSON/normal response instead of SSE - send final as single chunk
+                            // When captureToolCalls is active, use cleanText (fence blocks stripped)
+                            // rather than raw content which includes the visible fence block.
+                            const content = captureToolCalls && _captureCleanText
+                                ? _captureCleanText
+                                : result.choices[0].message.content;
+                            logDebug(`JSON response content length: ${content.length}`);
+                            if (typeof streamingCallback === 'function') {
+                                streamingCallback(content);
+                            } else {
+                                streamedContent += content;
+                                writeSse({
+                                    id: 'chatcmpl-stream',
+                                    object: 'chat.completion.chunk',
+                                    created: Math.floor(Date.now() / 1000),
+                                    model: mappedModel || DEFAULT_MODEL,
+                                    choices: [
+                                        { index: 0, delta: { content }, finish_reason: null }
+                                    ]
+                                });
+                            }
+                        } else {
+                            logDebug(`Result structure: ${JSON.stringify(Object.keys(result))}`);
+                        }
                     }
                     // Chunks were already sent via streamingCallback, don't duplicate!
 
@@ -1754,12 +1993,18 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         choices: [
                             { index: 0, delta: {}, finish_reason: 'stop' }
                         ],
-                        usage
+                        usage,
+                        ...(survived ? {
+                            x_qwen_chat_id: result.chatId,
+                            x_qwen_parent_id: result.parentId || result.response_id || null,
+                            response_id: result.response_id || result.parentId || null
+                        } : {})
                     });
                     res.write('data: [DONE]\n\n');
                     res.end();
 
                 } catch (error) {
+                    if (sessionPlan && !turnCommitted && !turnFinalized) sessionStore.fail(sessionPlan, error?.message || 'stream_error', { sentToQwen: true });
                     logError('Error handling streaming request', error);
                     writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, 'Internal server error', hasStreamedChunks);
                     writeSse({
@@ -1778,18 +2023,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 const qwenChatId = resolveQwenChatId(effectiveChatId);
                 const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, freshHistoryMessage, freshHistoryFiles, historyMessage, historyFiles, prepareFreshChat, signal, keepChat });
 
-                // Cleanup chat by configured policy (default all).
-                cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat });
-                if (result.error) forgetSessionChat(req, conversationScope);
-
-                // Save chatId to session for subsequent requests
-                if (keepChat && !result.error && result.chatId) {
-                    if (shouldPersistSessionContext(conversationScope)) {
-                        saveChatIdForSession(req, result.chatId, result.parentId, conversationScope);
-                    }
-                }
-
                 if (result.error) {
+                    finalizeTurn(result, { failedReason: result.error });
                     const { status, body } = nonStreamErrorBody(result);
                     return res.status(status).json(body);
                 }
@@ -1797,11 +2032,12 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 const { calls: toolCalls, dropped, cleanText: toolCleanText } = resolveToolCalls(result, combinedTools, tool_choice);
                 if (toolCalls.length > 0) {
                     if (dropped.length > 0) logWarn(`Tool call parse dropped: ${dropped.join('; ')}`);
+                    const { effectiveKeepChat } = finalizeTurn(result, { assistantContent: toolCleanText, toolCalls });
                     const reasoning = result?.choices?.[0]?.message?.reasoning_content || '';
                     return res.json(withoutDoomedChatIds(
                         buildOpenAIToolResponse(result, mappedModel, toolCalls, toolCleanText, reasoning, usageContext),
                         result,
-                        { keepChat, isMeta }
+                        { keepChat: effectiveKeepChat, isMeta }
                     ));
                 }
                 if (dropped.length > 0) logWarn(`Tool calls dropped with no usable calls: ${dropped.join('; ')}`);
@@ -1810,14 +2046,17 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     || (dropped.length > 0 && (!toolCleanText || dropped.some(isToolChoiceViolation) || dropped.some(isHallucinatedToolResultDrop))))) {
                     // No valid call survived (the success path above returned). A required/named
                     // tool_choice is not satisfied by prose: report it instead of a fake "stop".
+                    const missingMsg = describeMissingToolCall(dropped, tool_choice);
+                    finalizeTurn(result, { failedReason: missingMsg });
                     return res.status(502).json({
-                        error: { message: describeMissingToolCall(dropped, tool_choice), type: 'server_error' }
+                        error: { message: missingMsg, type: 'server_error' }
                     });
                 }
 
                 const finalContent = (Array.isArray(combinedTools) && combinedTools.length > 0 && tool_choice !== 'none' && toolCleanText)
                     ? toolCleanText
                     : (result.choices?.[0]?.message?.content || "");
+                const { effectiveKeepChat } = finalizeTurn(result, { assistantContent: finalContent });
                 const finalReasoning = result.choices?.[0]?.message?.reasoning_content || '';
                 const openaiResponse = {
                     id: result.id || "chatcmpl-" + Date.now(),
@@ -1839,7 +2078,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         reasoningText: finalReasoning
                     }),
                     chatId: result.chatId,
-                    parentId: result.parentId
+                    parentId: result.parentId || result.response_id || null,
+                    response_id: result.response_id || result.parentId || null,
+                    x_qwen_chat_id: result.chatId,
+                    x_qwen_parent_id: result.parentId || result.response_id || null
                 };
 
                 // Save chat history
@@ -1857,7 +2099,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     }
                 }
 
-                res.json(withoutDoomedChatIds(openaiResponse, result, { keepChat, isMeta }));
+                res.json(withoutDoomedChatIds(openaiResponse, result, { keepChat: effectiveKeepChat, isMeta }));
+            }
+            } finally {
+                if (sessionPlan) sessionStore.endTurn(sessionPlan);
             }
         } catch (error) {
             logError('Error processing request', error);

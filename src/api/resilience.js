@@ -223,6 +223,38 @@ export function isCaptchaResponse(response = {}) {
     }));
 }
 
+const STALE_CHAT_OR_PARENT_RE = /chat(?:_|\s+)(?:(?:is|does)[_\s]+)?not[_\s]+exist|chat[_\s]+not[_\s]+found|parent(?:_?id)?[_\s]*(?:(?:is|does)[_\s]+)?not[_\s]+(?:found|exist)|message[_\s]+not[_\s]+found|record[_\s]+not[_\s]+found/i;
+
+/**
+ * Detect upstream failures caused by reusing a deleted/expired Qwen chatId or
+ * invalid parentId so sendMessage() can automatically fall back to a fresh chat
+ * with full conversation history.
+ */
+export function isStaleChatOrParentError(response = {}) {
+    if (!response || response.quotaLimited) return false;
+    const status = Number(response.status);
+    if (status === 401 || status === 429) return false;
+    const text = [response.error, response.details, response.errorBody]
+        .filter(part => typeof part === 'string' && part)
+        .join(' ');
+    if (/model\s+not\s+found/i.test(text)) return false;
+    if (status === 404) return true;
+    return text ? STALE_CHAT_OR_PARENT_RE.test(text) : false;
+}
+
+/**
+ * A "stale chat" verdict that rests ONLY on a bare HTTP 404 (the text says nothing about a chat or
+ * parent). It may just as well be a wrong endpoint or a WAF page, so callers should spend at most
+ * one fresh-chat retry on it instead of the whole retry budget.
+ */
+export function isWeakStaleChatSignal(response = {}) {
+    if (!isStaleChatOrParentError(response)) return false;
+    const text = [response?.error, response?.details, response?.errorBody]
+        .filter(part => typeof part === 'string' && part)
+        .join(' ');
+    return !(text && STALE_CHAT_OR_PARENT_RE.test(text));
+}
+
 /** HTTP status to return to an OpenAI client when sendMessage/createChat fails. */
 // Deliberately narrow: "too long" / "exceeds maximum" alone also appear in unrelated errors
 // (navigation timeouts, file names, retry budgets) that a client cannot fix by compacting.

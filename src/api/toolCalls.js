@@ -1285,11 +1285,13 @@ function _formatToolContinuationTurn(messages, tailItems, prevAssistant, history
     for (const item of tailItems) {
         const { m, role } = item;
         const content = _stringifyContent(m.content);
-        if (role === 'tool') {
+        if (role === 'tool' || role === 'function') {
             const tcid = String(m.tool_call_id || '');
             const name = m.name || idToName[tcid] || 'tool';
             if (tcid) seenIds.add(tcid);
             blocks.push(`=== RESULT tool=${name} id=${tcid} ===\n${content}\n=== END RESULT ${tcid} ===`);
+        } else if (role === 'system' && content && content.trim()) {
+            userParts.push(`[System instruction]: ${content}`);
         } else if (content && content.trim()) {
             userParts.push(content);
         }
@@ -1448,6 +1450,65 @@ export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, 
         currentMessage: twoTurn.historyMessage ? twoTurn.currentMessage : messageContent,
         splitIndex: twoTurn.historyMessage ? twoTurn.splitIndex : -1,
         isToolContinuation: Boolean(twoTurn.historyMessage && twoTurn.isToolContinuation)
+    };
+}
+
+/**
+ * Build the prompt content for a continued/forked turn when Qwen already holds
+ * `messages[0..baseN-1]` under `parentId = responseId`.
+ * Only `messages[baseN..]` (or `deltaMessages`, post attachment-extraction) is rendered.
+ */
+export function buildContinuationDeltaPrompt(messages, baseN = 0, {
+    deltaMessages = null,
+    tools = null,
+    toolChoice = null,
+    taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS
+} = {}) {
+    const historySlice = Array.isArray(messages) ? messages.slice(0, baseN) : [];
+    const delta = Array.isArray(deltaMessages)
+        ? deltaMessages
+        : (Array.isArray(messages) ? messages.slice(baseN) : []);
+
+    const tailItems = [];
+    for (const m of delta) {
+        if (!m || typeof m !== 'object') continue;
+        const role = m.role === 'developer' ? 'system' : (m.role || 'user');
+        // System/developer messages are NOT rendered into the turn: the caller rebuilds
+        // payload.system_message from every system message on each request, so rendering them here as
+        // `[System instruction]: ...` would deliver the same text twice.
+        if (role === 'system') continue;
+        tailItems.push({ m, role });
+    }
+
+    const hasToolResults = tailItems.some(item => item.role === 'tool' || item.role === 'function');
+    let messageContent = '';
+    if (hasToolResults) {
+        let prevAssistant = null;
+        for (let i = historySlice.length - 1; i >= 0; i--) {
+            if (historySlice[i]?.role === 'assistant') {
+                prevAssistant = historySlice[i];
+                break;
+            }
+        }
+        messageContent = _formatToolContinuationTurn(messages, tailItems, prevAssistant, historySlice, taskAnchorChars);
+    } else {
+        const parts = [];
+        for (const { m, role } of tailItems) {
+            const content = _stringifyContent(m.content);
+            if (!content || !content.trim()) continue;
+            if (role === 'system') parts.push(`[System instruction]: ${content}`);
+            else if (role === 'user') parts.push(content);
+            else parts.push(`${role}: ${content}`);
+        }
+        messageContent = parts.join('\n\n');
+    }
+
+    // The tool_choice instruction is NOT appended here: _buildToolUseBlock() already puts it into the
+    // `# Tool Use` block of payload.system_message, which is resent every turn.
+
+    return {
+        messageContent,
+        isToolContinuation: hasToolResults
     };
 }
 
