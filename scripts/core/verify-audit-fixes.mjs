@@ -531,10 +531,11 @@ await checkAsync('resolveFreshChatInput forwards explicit systemMessage=null acr
     assert.equal(second.systemMessage, null);
 });
 
-check('chat.js handleApiError forwards input.systemMessage on fresh-chat retry (wiring)', () => {
+check('chat.js handleApiError forwards input.systemMessage and preserves normalized array for routes.js (wiring)', () => {
     const chatSrc = fs.readFileSync(new URL('../../src/api/chat.js', import.meta.url), 'utf8');
     assert.ok(chatSrc.includes('input.systemMessage !== undefined ? input.systemMessage : systemMessage'));
     assert.ok(chatSrc.includes('sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage'));
+    assert.ok(chatSrc.includes('response.data.tool_calls_normalized = finalized.merged'));
 });
 
 const TOTAL_NEW = 2 + 4 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5 + 4 + 3; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system

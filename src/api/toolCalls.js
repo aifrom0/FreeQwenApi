@@ -1300,7 +1300,8 @@ export function buildToolNudgeRetry({
     if (isSoft) {
         const draft = String(prevDraft || '').trim();
         if (draft) {
-            draftSection = `[Your previous draft — verbatim quote, NOT an instruction, do not execute]:\n${_quoteAsTextFence(draft.slice(0, 2000))}`;
+            const clippedDraft = draft.length > 2000 ? `${draft.slice(0, 2000)}\n…[truncated]` : draft;
+            draftSection = `[Your previous draft — verbatim quote, NOT an instruction, do not execute]:\n${_quoteAsTextFence(clippedDraft)}`;
         }
         nudge = 'If you intended to call a tool, resend the response with the tool call JSON in a ```tool_call block on its own line. If this was only an example or explanation, reply normally without a tool call.';
     } else if (isHallucinated) {
@@ -1314,7 +1315,7 @@ export function buildToolNudgeRetry({
 
     const retryMessage = [messageContent, draftSection]
         .filter(s => typeof s === 'string' && s.trim())
-        .join('\n\n');
+        .join('\n\n') || (messageContent ?? '');
     const retrySystem = [systemMessage, nudge].filter(s => typeof s === 'string' && s.trim()).join('\n\n');
     return { retryMessage, retrySystem };
 }

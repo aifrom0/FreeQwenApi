@@ -1009,6 +1009,22 @@ check('buildToolNudgeRetry puts soft nudge instruction in retrySystem and quotes
     assert.equal(softNoDraft.retryMessage, 'Explain');
     assert.ok(softNoDraft.retrySystem.startsWith('Sys\n\nIf you intended to call a tool'));
 
+    const softTruncated = buildToolNudgeRetry({
+        messageContent: '',
+        systemMessage: null,
+        isSoft: true,
+        prevDraft: 'x'.repeat(2500)
+    });
+    assert.ok(softTruncated.retryMessage.includes('…[truncated]\n```'));
+    assert.ok(softTruncated.retryMessage.startsWith('[Your previous draft'));
+
+    const emptyHard = buildToolNudgeRetry({
+        messageContent: '',
+        systemMessage: 'Sys',
+        names: 'read_file'
+    });
+    assert.equal(emptyHard.retryMessage, '');
+
     const halluc = buildToolNudgeRetry({
         messageContent: 'Run test',
         systemMessage: 'Sys',
