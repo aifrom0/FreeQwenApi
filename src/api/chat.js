@@ -887,7 +887,31 @@ export async function resolveAuthToken(browserContext) {
     return authToken ? { id: 'browser', token: authToken, source: 'browser' } : null;
 }
 
-function buildUserMessageNode(messageContent, model, parentId, files, chatType, featureConfig) {
+function buildChatFeatureConfig(chatType, tools, hasDeclaredTools, reasoningMode) {
+    const isVideo = chatType === 't2v';
+    const hasCustomTools = Boolean(hasDeclaredTools || (Array.isArray(tools) && tools.length > 0));
+    // Mirror the shape of a real Qwen UI request. The web API rejects older
+    // hand-built payloads with Internal_Server_Error when these fields are
+    // missing (notably version / chatId / parentId).
+    const featureConfig = {
+        thinking_enabled: true,
+        output_schema: 'phase',
+        research_mode: 'normal',
+        auto_thinking: true,
+        thinking_mode: 'Auto',
+        thinking_format: 'summary',
+        auto_search: hasCustomTools && !isVideo ? false : true
+    };
+    if (isVideo) {
+        featureConfig.auto_search = true;
+    }
+    // reasoning_effort selects one of Qwen's real UI modes. No mode => the
+    // default Auto config above stays byte-for-byte unchanged.
+    applyFeatureConfigMode(featureConfig, reasoningMode);
+    return featureConfig;
+}
+
+export function buildUserMessageNode(messageContent, model, parentId, files, chatType, featureConfig) {
     const userMessageId = crypto.randomUUID();
     const assistantChildId = crypto.randomUUID();
     return {
@@ -909,36 +933,20 @@ function buildUserMessageNode(messageContent, model, parentId, files, chatType, 
     };
 }
 
-function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMessage, tools, toolChoice, chatType = 't2t', size = null, reasoningMode = null, hasDeclaredTools = false, historyTurn = null) {
+export function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMessage, tools, toolChoice, chatType = 't2t', size = null, reasoningMode = null, hasDeclaredTools = false, historyTurn = null) {
     const isVideo = chatType === 't2v';
-    const hasCustomTools = Boolean(hasDeclaredTools || (Array.isArray(tools) && tools.length > 0));
-
-    // Mirror the shape of a real Qwen UI request. The web API rejects older
-    // hand-built payloads with Internal_Server_Error when these fields are
-    // missing (notably version / chatId / parentId).
-    const featureConfig = {
-        thinking_enabled: true,
-        output_schema: 'phase',
-        research_mode: 'normal',
-        auto_thinking: true,
-        thinking_mode: 'Auto',
-        thinking_format: 'summary',
-        auto_search: hasCustomTools && !isVideo ? false : true
-    };
-    if (isVideo) {
-        featureConfig.auto_search = true;
-    }
-    // reasoning_effort selects one of Qwen's real UI modes. No mode => the
-    // default Auto config above stays byte-for-byte unchanged.
-    applyFeatureConfigMode(featureConfig, reasoningMode);
+    const featureConfig = buildChatFeatureConfig(chatType, tools, hasDeclaredTools, reasoningMode);
 
     const newMessage = buildUserMessageNode(messageContent, model, parentId, files, chatType, featureConfig);
-    const messagesPayload = (historyTurn && typeof historyTurn.message === 'string' && historyTurn.message && !parentId)
-        ? [
-            buildUserMessageNode(historyTurn.message, model, parentId, historyTurn.files || [], chatType, featureConfig),
-            newMessage
-        ]
-        : [newMessage];
+    const hasPrebuiltNode = Boolean(historyTurn && historyTurn.role === 'user' && typeof historyTurn.fid === 'string' && historyTurn.fid);
+    const historyNode = (!parentId && historyTurn)
+        ? (hasPrebuiltNode
+            ? historyTurn
+            : (typeof historyTurn.message === 'string' && historyTurn.message
+                ? buildUserMessageNode(historyTurn.message, model, parentId, historyTurn.files || [], chatType, featureConfig)
+                : null))
+        : null;
+    const messagesPayload = historyNode ? [historyNode, newMessage] : [newMessage];
 
     const payload = {
         stream: !isVideo,
@@ -2334,13 +2342,27 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             ? options.historyMessage
             : null;
         const rawHistoryFiles = Array.isArray(options.historyFiles) ? options.historyFiles : [];
+        if (rawHistoryMessage && parentId) {
+            logWarn(`[history-split] Ignoring historyMessage because parentId=${parentId} is set; merging historyFiles only`);
+        }
         const useTwoMessages = Boolean(rawHistoryMessage && !parentId);
-        const historyTurn = useTwoMessages ? { message: rawHistoryMessage, files: rawHistoryFiles } : null;
+        // Build the history node once per sendMessage() so an eventual tool-nudge
+        // retry reuses the exact same `fid` instead of allocating a second history root.
+        const historyNode = useTwoMessages
+            ? buildUserMessageNode(
+                rawHistoryMessage,
+                model,
+                parentId,
+                rawHistoryFiles,
+                chatType,
+                buildChatFeatureConfig(chatType, tools, hasDeclaredTools, reasoningMode)
+            )
+            : null;
         const effectiveFiles = useTwoMessages
             ? (files || [])
             : [...rawHistoryFiles, ...(files || [])];
 
-        const payload = buildPayloadV2(messageContent, model, chatId, parentId, effectiveFiles, systemMessage, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn);
+        const payload = buildPayloadV2(messageContent, model, chatId, parentId, effectiveFiles, systemMessage, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyNode);
         logDebug('=== PAYLOAD V2 ===\n' + JSON.stringify(payload, null, 2));
         logDebug(`Sending message to chat ${chatId} with parent_id: ${parentId || 'null'}`);
 
@@ -2381,7 +2403,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                     names,
                     dropped: first.textDropped
                 });
-                const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn);
+                const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyNode);
                 logWarn(`Tool call missing/broken; retrying once with ${isSoft ? 'soft' : 'hard'} nudge. dropped=${first.textDropped.join('; ') || 'none'}`);
                 options = { ...options, _toolRetryDone: true };
                 const nudgeStartedAt = Date.now();

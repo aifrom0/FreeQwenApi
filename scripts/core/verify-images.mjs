@@ -1,7 +1,7 @@
 // Offline fixtures for Qwen image attachment selection. No network/browser.
 import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
-import { collectImageParts, attachmentSourceToBuffer, prepareOpenAIImages, partitionFilesBySplitIndex } from '../../src/api/fileUpload.js';
+import { collectImageParts, attachmentSourceToBuffer, prepareOpenAIImages, partitionFilesBySplitIndex, assembleSplitHistoryOutcome } from '../../src/api/fileUpload.js';
 
 let checks = 0;
 function check(name, fn) {
@@ -260,5 +260,58 @@ check('partitionFilesBySplitIndex puts earlier msg files in historyFiles and tai
     assert.deepEqual(unsplit.currentFiles, [f1, f2]);
 });
 
+check('partitionFilesBySplitIndex deduplicates identical files across fileEntries and client msg.files', () => {
+    const dup = { id: 'same_1', url: 'https://x/1.png' };
+    const other = { id: 'other_2', url: 'https://x/2.png' };
+    const msgs = [
+        { role: 'user', content: 'old', files: [dup, other] },
+        { role: 'user', content: 'new' }
+    ];
+    const out = partitionFilesBySplitIndex([{ file: { id: 'same_1', url: 'https://x/1.png' }, msgIndex: 0 }], msgs, 1, { includeClientFiles: true });
+    assert.equal(out.historyFiles.length, 2);
+    assert.equal(out.currentFiles.length, 0);
+});
+
+check('assembleSplitHistoryOutcome covers all 4 branches including image-only current turn', () => {
+    const hf = { id: 'hf1' };
+    const cf = { id: 'cf1' };
+    const fallback = [hf, cf];
+
+    // 1. Single turn -> historyMessage null -> unsplit, returns fallback
+    const single = assembleSplitHistoryOutcome([{ role: 'user', content: 'only' }], [{ file: cf, msgIndex: 0 }], fallback);
+    assert.equal(single.used, false);
+    assert.deepEqual(single.files, fallback);
+
+    // 2. Empty current turn & no currentFiles -> unsplit (avoid blank messages[1])
+    const msgsBlankCur = [
+        { role: 'user', content: 'prior turn' },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: '   ' }
+    ];
+    const blankCur = assembleSplitHistoryOutcome(msgsBlankCur, [{ file: hf, msgIndex: 0 }], fallback);
+    assert.equal(blankCur.used, false);
+    assert.deepEqual(blankCur.files, fallback);
+
+    // 3. Image-only current turn (empty text, non-empty currentFiles) -> split allowed!
+    const imageOnlyCur = assembleSplitHistoryOutcome(msgsBlankCur, [{ file: hf, msgIndex: 0 }, { file: cf, msgIndex: 2 }], fallback);
+    assert.equal(imageOnlyCur.used, true);
+    assert.deepEqual(imageOnlyCur.historyFiles, [hf]);
+    assert.deepEqual(imageOnlyCur.files, [cf]);
+
+    // 4. Text + history turn -> split
+    const msgsTextCur = [
+        { role: 'user', content: 'prior turn' },
+        { role: 'assistant', content: 'reply' },
+        { role: 'user', content: 'follow up' }
+    ];
+    const textCur = assembleSplitHistoryOutcome(msgsTextCur, [{ file: hf, msgIndex: 0 }, { file: cf, msgIndex: 2 }], fallback);
+    assert.equal(textCur.used, true);
+    assert.equal(textCur.messageContent, 'follow up');
+    assert.deepEqual(textCur.historyFiles, [hf]);
+    assert.deepEqual(textCur.files, [cf]);
+});
+
+const TOTAL = 18 + 2;
 console.log(`checks: ${checks}`);
-console.log('PASS');
+console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL}, got ${checks})`);
+process.exit(checks === TOTAL ? 0 : 1);

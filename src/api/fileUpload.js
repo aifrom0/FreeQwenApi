@@ -3,6 +3,7 @@ import { saveAuthToken } from '../browser/session.js';
 import { logInfo, logError, logWarn } from '../logger/index.js';
 import { getAuthToken, extractAuthToken, pagePool, loadBaxiaHeaders, resolveAuthToken, recoverBrowserToken } from './chat.js';
 import { decodeTokenInfo, isUnauthorizedResult } from './authRecovery.js';
+import { splitStatelessHistoryTurns } from './toolCalls.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -428,16 +429,23 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
 // Partition uploaded attachments (and optional client-supplied `m.files`) between
 // `messages[0]` (history) and `messages[1]` (current turn) around `splitIndex`.
 export function partitionFilesBySplitIndex(fileEntries = [], messages = [], splitIndex = -1, { includeClientFiles = false } = {}) {
-    const entries = Array.isArray(fileEntries) ? [...fileEntries] : [];
+    const seen = new Set();
+    const entries = [];
+    for (const entry of Array.isArray(fileEntries) ? fileEntries : []) {
+        if (!entry || !entry.file) continue;
+        const key = entry.file?.id || entry.file?.url || entry.file;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        entries.push(entry);
+    }
     if (includeClientFiles && Array.isArray(messages)) {
-        const seenClient = new Set();
         for (let i = 0; i < messages.length; i++) {
             const msg = messages[i];
             if (!msg || msg.role !== 'user' || !Array.isArray(msg.files)) continue;
             for (const f of msg.files) {
                 const key = f?.id || f?.url || f;
-                if (seenClient.has(key)) continue;
-                seenClient.add(key);
+                if (seen.has(key)) continue;
+                seen.add(key);
                 entries.push({ file: f, msgIndex: i });
             }
         }
@@ -452,6 +460,25 @@ export function partitionFilesBySplitIndex(fileEntries = [], messages = [], spli
         else currentFiles.push(entry.file);
     }
     return { historyFiles, currentFiles };
+}
+
+export function assembleSplitHistoryOutcome(messages, fileEntries, fallbackFiles, { includeClientFiles = false, twoTurn = null, toolFormat = 'fence' } = {}) {
+    const resolved = twoTurn || splitStatelessHistoryTurns(messages, { toolFormat });
+    const partitioned = partitionFilesBySplitIndex(fileEntries, messages, resolved.splitIndex, { includeClientFiles });
+    const canUseSplit = Boolean(
+        resolved.historyMessage
+        && (String(resolved.currentMessage || '').trim().length > 0 || partitioned.currentFiles.length > 0)
+    );
+    if (!canUseSplit) {
+        return { used: false, historyMessage: null, historyFiles: [], files: fallbackFiles };
+    }
+    return {
+        used: true,
+        messageContent: resolved.currentMessage,
+        historyMessage: resolved.historyMessage,
+        historyFiles: partitioned.historyFiles,
+        files: partitioned.currentFiles
+    };
 }
 
 async function validateBrowserContext() {

@@ -1173,12 +1173,14 @@ function _buildIdToNameMap(messages) {
 function _serializeMessages(messages, {
     prefixUser = false,
     inlineSystem = true,
-    systemPrefix = '[System instruction]: '
+    systemPrefix = '[System instruction]: ',
+    toolFormat = 'fence'
 } = {}) {
     const idToName = _buildIdToNameMap(messages);
     const systemParts = [];
     const bodyParts = [];
     const combined = new Set(); // tool_call_ids already included inline with assistant
+    const neutralTools = toolFormat === 'text';
 
     for (let i = 0; i < (messages || []).length; i++) {
         const m = messages[i];
@@ -1195,7 +1197,12 @@ function _serializeMessages(messages, {
                 systemParts.push(content);
             }
         } else if (role === 'assistant') {
-            if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+            if (neutralTools) {
+                if (content) bodyParts.push(`Assistant: ${content}`);
+                if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+                    bodyParts.push(`Assistant tool calls: ${JSON.stringify(m.tool_calls)}`);
+                }
+            } else if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
                 const blocks = [];
                 for (const tc of m.tool_calls) {
                     const fn = (tc && tc.function) || {};
@@ -1222,12 +1229,17 @@ function _serializeMessages(messages, {
                 bodyParts.push(`[Assistant]: ${content}`);
             }
         } else if (role === 'tool') {
-            const tcid = m.tool_call_id || '';
-            if (combined.has(tcid)) continue; // already inlined above
-            const name = m.name || idToName[tcid] || 'tool';
-            bodyParts.push(`[Tool result for ${name} (id=${tcid})]: ${content}`);
+            if (neutralTools) {
+                const name = m.name || m.tool_call_id || 'tool';
+                bodyParts.push(`Tool result (${name}): ${content}`);
+            } else {
+                const tcid = m.tool_call_id || '';
+                if (combined.has(tcid)) continue; // already inlined above
+                const name = m.name || idToName[tcid] || 'tool';
+                bodyParts.push(`[Tool result for ${name} (id=${tcid})]: ${content}`);
+            }
         } else {
-            bodyParts.push(prefixUser ? `USER: ${content}` : content);
+            bodyParts.push(neutralTools ? `User: ${content}` : (prefixUser ? `USER: ${content}` : content));
         }
     }
 
@@ -1235,6 +1247,7 @@ function _serializeMessages(messages, {
 }
 
 const DEFAULT_TASK_ANCHOR_CHARS = 500;
+const _TOOL_CONTINUATION_SYSTEM = 'Continue the task from where you left off. Call more tools with a ```tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back.';
 
 function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS) {
     if (!limit || limit <= 0 || !Array.isArray(historyMessages)) return '';
@@ -1243,7 +1256,8 @@ function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS)
         if (!m || m.role !== 'user') continue;
         const text = _stringifyContent(m.content).replace(/\s+/g, ' ').trim();
         if (!text) continue;
-        const clipped = text.length > limit ? `${text.slice(0, limit).trimEnd()} ...` : text;
+        const rawClipped = text.length > limit ? `${text.slice(0, limit).trimEnd()} ...` : text;
+        const clipped = rawClipped.replace(/"/g, '\\"');
         return `\n\n[Current task] The human's latest request, which you are still working on: "${clipped}". Keep answering THIS request; ignore unrelated earlier topics in any attached history.`;
     }
     return '';
@@ -1273,19 +1287,16 @@ function _formatToolContinuationTurn(messages, tailItems, prevAssistant, history
             const tcid = String(tc?.id || '');
             if (tcid && !seenIds.has(tcid)) {
                 const name = tc?.function?.name || 'tool';
-                blocks.push(`=== RESULT tool=${name} id=${tcid} MISSING ===`);
+                blocks.push(`=== RESULT tool=${name} id=${tcid} MISSING ===\n(no result returned; you may retry this call)`);
             }
         }
     }
 
     const results = blocks.join('\n\n');
-    const userPart = userParts.length > 0 ? `[User message]\n${userParts.join('\n\n')}\n\n` : '';
+    const userPart = userParts.length > 0 ? `\n\n[User message]\n${userParts.join('\n\n')}` : '';
     const taskAnchor = userParts.length === 0 ? _findTaskAnchorText(historyMessages, taskAnchorChars) : '';
     return `[Tool results] System output for your previous tool_call(s). Not from the human.\n\n`
-        + `${results}\n\n`
-        + `${userPart}`
-        + `Continue the task from where you left off. Call more tools with a \`\`\`tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back.`
-        + `${taskAnchor}`;
+        + `${results}${userPart}${taskAnchor}`;
 }
 
 /**
@@ -1295,12 +1306,12 @@ function _formatToolContinuationTurn(messages, tailItems, prevAssistant, history
  *   and keep the final `user` turn verbatim as `currentMessage`.
  * - When it ends with `tool` result(s) (OpenCode/Cline agent loop), put turns up through
  *   the last `assistant` (including its `tool_call` blocks) into `historyMessage`, and
- *   format the trailing `tool` results + continuation prompt + `[Current task]` anchor
- *   (ported from qwen-web2api session mode) as `currentMessage`.
+ *   format the trailing `tool` results + `[Current task]` anchor as pure data in `currentMessage`
+ *   (continuation tool-usage guidance goes into `system_message`).
  *
- * @returns {{ historyMessage: string|null, currentMessage: string|null, splitIndex: number }}
+ * @returns {{ historyMessage: string|null, currentMessage: string|null, splitIndex: number, isToolContinuation: boolean }}
  */
-export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS } = {}) {
+export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS, toolFormat = 'fence' } = {}) {
     const indexed = [];
     for (let i = 0; i < (messages || []).length; i++) {
         const m = messages[i];
@@ -1310,22 +1321,24 @@ export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT
         indexed.push({ m, idx: i, role });
     }
     if (indexed.length <= 1) {
-        return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+        return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
     }
 
+    const joiner = toolFormat === 'text' ? '\n' : '\n\n';
     const last = indexed[indexed.length - 1];
     if (last.role === 'user') {
         const splitIndex = last.idx;
         const historyMsgs = messages.slice(0, splitIndex);
         const historyMessage = _serializeMessages(historyMsgs, {
             prefixUser: true,
-            inlineSystem: false
-        }).bodyParts.filter(Boolean).join('\n\n');
+            inlineSystem: false,
+            toolFormat
+        }).bodyParts.filter(Boolean).join(joiner);
         const currentMessage = _stringifyContent(last.m.content);
         if (!historyMessage) {
-            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+            return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
         }
-        return { historyMessage, currentMessage, splitIndex };
+        return { historyMessage, currentMessage, splitIndex, isToolContinuation: false };
     }
 
     if (last.role === 'tool') {
@@ -1346,26 +1359,27 @@ export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT
             }
         }
         if (tailStartPos <= 0 || tailStartPos >= indexed.length) {
-            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+            return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
         }
 
         const splitIndex = indexed[tailStartPos].idx;
         const historyMsgs = messages.slice(0, splitIndex);
         const historyMessage = _serializeMessages(historyMsgs, {
             prefixUser: true,
-            inlineSystem: false
-        }).bodyParts.filter(Boolean).join('\n\n');
+            inlineSystem: false,
+            toolFormat
+        }).bodyParts.filter(Boolean).join(joiner);
         if (!historyMessage) {
-            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+            return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
         }
 
         const prevAssistant = lastAssistantPos >= 0 ? indexed[lastAssistantPos].m : null;
         const tailItems = indexed.slice(tailStartPos);
         const currentMessage = _formatToolContinuationTurn(messages, tailItems, prevAssistant, historyMsgs, taskAnchorChars);
-        return { historyMessage, currentMessage, splitIndex };
+        return { historyMessage, currentMessage, splitIndex, isToolContinuation: true };
     }
 
-    return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+    return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
 }
 
 /**
@@ -1373,15 +1387,15 @@ export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT
  * instructions, `# Tool Use` schema/rules, and the tool reminder) and
  * `messageContent` (only conversation turns — no tool instructions).
  * When `splitHistory: true`, multi-turn conversations also produce `historyMessage`,
- * `currentMessage`, and `splitIndex` for Qwen's 2-message `[history, current]` mode.
+ * `currentMessage`, `splitIndex`, and `isToolContinuation` for Qwen's 2-message `[history, current]` mode.
  *
  * @param {Array}  messages      - OpenAI messages array
  * @param {Array}  [tools]       - OpenAI tools array (optional)
  * @param {*}      [tool_choice] - OpenAI tool_choice value (optional)
- * @param {Object} [options]     - Optional `{ splitHistory, taskAnchorChars }`
- * @returns {{ systemMessage: string|null, messageContent: string, historyMessage: string|null, currentMessage: string, splitIndex: number }}
+ * @param {Object} [options]     - Optional `{ splitHistory, taskAnchorChars, toolFormat }`
+ * @returns {{ systemMessage: string|null, messageContent: string, historyMessage: string|null, currentMessage: string, splitIndex: number, isToolContinuation: boolean }}
  */
-export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, { splitHistory = false, taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS } = {}) {
+export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, { splitHistory = false, taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS, toolFormat = 'fence' } = {}) {
     const toolBlock = _buildToolUseBlock(tools, tool_choice);
     const nonSystemMessages = (messages || []).filter(m => {
         if (!m || typeof m !== 'object') return false;
@@ -1393,24 +1407,31 @@ export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, 
 
     const { systemParts, bodyParts } = _serializeMessages(messages, {
         prefixUser: isMultiTurnOrNonUser,
-        inlineSystem: false
+        inlineSystem: false,
+        toolFormat
     });
 
+    const twoTurn = splitHistory
+        ? splitStatelessHistoryTurns(messages, { taskAnchorChars, toolFormat })
+        : { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
+
     if (toolBlock) {
-        systemParts.push(toolBlock, _TOOL_REMINDER.trim());
+        systemParts.push(toolBlock);
+        if (twoTurn.historyMessage && twoTurn.isToolContinuation) {
+            systemParts.push(_TOOL_CONTINUATION_SYSTEM);
+        }
+        systemParts.push(_TOOL_REMINDER.trim());
     }
 
     const systemMessage = systemParts.filter(Boolean).join('\n\n') || null;
     const messageContent = bodyParts.filter(Boolean).join('\n\n');
-    const twoTurn = splitHistory
-        ? splitStatelessHistoryTurns(messages, { taskAnchorChars })
-        : { historyMessage: null, currentMessage: null, splitIndex: -1 };
     return {
         systemMessage,
         messageContent,
         historyMessage: twoTurn.historyMessage,
         currentMessage: twoTurn.historyMessage ? twoTurn.currentMessage : messageContent,
-        splitIndex: twoTurn.historyMessage ? twoTurn.splitIndex : -1
+        splitIndex: twoTurn.historyMessage ? twoTurn.splitIndex : -1,
+        isToolContinuation: Boolean(twoTurn.historyMessage && twoTurn.isToolContinuation)
     };
 }
 
@@ -1451,7 +1472,7 @@ export function buildToolNudgeRetry({
         }
         nudge = 'If you intended to call a tool, resend the response with the tool call JSON in a ```tool_call block on its own line. If this was only an example or explanation, reply normally without a tool call.';
     } else if (isHallucinated) {
-        nudge = `IMPORTANT: Your previous attempt wrote "[Tool result for ...]" yourself instead of waiting for real tool execution. NEVER write "[Tool result for ...]" or fabricate tool outputs. If you need to call a tool, respond ONLY with valid \`\`\`tool_call JSON block(s) using one of these tools: ${names}, and stop immediately after the block(s). If no tool is needed, reply normally without any "[Tool result for ...]" text.`;
+        nudge = `IMPORTANT: Your previous attempt wrote "[Tool result for ...]" or "=== RESULT tool=... ===" yourself instead of waiting for real tool execution. NEVER write "[Tool result for ...]" or "=== RESULT tool=... ===" or fabricate tool outputs. If you need to call a tool, respond ONLY with valid \`\`\`tool_call JSON block(s) using one of these tools: ${names}, and stop immediately after the block(s). If no tool is needed, reply normally without any "[Tool result for ...]" or "=== RESULT tool=... ===" text.`;
     } else {
         const reason = Array.isArray(dropped) && dropped.length > 0
             ? ` Previous attempt was rejected: ${dropped.join('; ')}.`
@@ -1524,15 +1545,17 @@ export function forcedToolName(toolChoice) {
 
 const TOOL_CHOICE_VIOLATION = 'tool_choice requires';
 const HALLUCINATED_TOOL_RESULT_PREFIX = 'hallucinated-tool-result';
-// Match column-0 (0-3 spaces) `[Tool result for ...]:` lines while ignoring
-// 4-space indented code blocks and template placeholders (`...`, `<name>`).
+// Match column-0 (0-3 spaces) `[Tool result for ...]:` and `=== RESULT tool=... ===`
+// lines while ignoring 4-space indented code blocks and template placeholders.
 const HALLUCINATED_TOOL_RESULT_LINE = /^ {0,3}\[Tool result for (?!\.\.\.)(?![^\r\n\]]*\(id=\.\.\.\))[^\r\n\]<>]+\]:/m;
+const HALLUCINATED_RESULT_MARKER_LINE = /^ {0,3}=== RESULT tool=(?!\.\.\.)(?![^\r\n]*\bid=\.\.\.)[^\r\n<>]+ === *$/m;
 
-/** True when text outside fenced code blocks mimics a prompt `[Tool result for ...]:` line. */
+/** True when text outside fenced code blocks mimics a prompt `[Tool result for ...]:` or `=== RESULT tool=... ===` line. */
 export function hasHallucinatedToolResult(text) {
     if (typeof text !== 'string' || !text) return false;
     const regions = scanFenceRegions(text);
-    if (regions.length === 0) return HALLUCINATED_TOOL_RESULT_LINE.test(text);
+    const hasMarker = (s) => HALLUCINATED_TOOL_RESULT_LINE.test(s) || HALLUCINATED_RESULT_MARKER_LINE.test(s);
+    if (regions.length === 0) return hasMarker(text);
     let outside = '';
     let cursor = 0;
     for (const r of regions) {
@@ -1540,7 +1563,7 @@ export function hasHallucinatedToolResult(text) {
         cursor = Math.max(cursor, r.end);
     }
     if (cursor < text.length) outside += text.slice(cursor);
-    return HALLUCINATED_TOOL_RESULT_LINE.test(outside);
+    return hasMarker(outside);
 }
 
 /** True for a dropped-call message produced when the model fabricated a tool result. */

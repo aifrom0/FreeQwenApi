@@ -4,7 +4,7 @@ import { getAuthenticationStatus, getBrowserContext, ensureBrowserConnection } f
 import { checkAuthentication } from '../browser/auth.js';
 import { logInfo, logError, logDebug, logWarn } from '../logger/index.js';
 import { resolveRequestedModel } from './modelMapping.js';
-import { getStsToken, uploadFileToQwen, prepareOpenAIImages, partitionFilesBySplitIndex } from './fileUpload.js';
+import { getStsToken, uploadFileToQwen, prepareOpenAIImages, assembleSplitHistoryOutcome } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
 import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE } from '../config.js';
@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, splitStatelessHistoryTurns, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -405,25 +405,6 @@ function cloneMessages(messages) {
         : msg));
 }
 
-function assembleSplitHistoryOutcome(messages, fileEntries, fallbackFiles, { includeClientFiles = false, twoTurn = null } = {}) {
-    const resolved = twoTurn || splitStatelessHistoryTurns(messages);
-    const partitioned = partitionFilesBySplitIndex(fileEntries, messages, resolved.splitIndex, { includeClientFiles });
-    const canUseSplit = Boolean(
-        resolved.historyMessage
-        && (resolved.currentMessage.trim().length > 0 || partitioned.currentFiles.length > 0)
-    );
-    if (!canUseSplit) {
-        return { used: false, historyMessage: null, historyFiles: [], files: fallbackFiles };
-    }
-    return {
-        used: true,
-        messageContent: resolved.currentMessage,
-        historyMessage: resolved.historyMessage,
-        historyFiles: partitioned.historyFiles,
-        files: partitioned.currentFiles
-    };
-}
-
 // A retry that switches to a brand-new Qwen chat has neither the history nor its
 // attachments there: rebuild both from the client's original messages.
 async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal }) {
@@ -438,7 +419,7 @@ async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal
     const allFiles = [...uniqueClientFiles, ...prepared.files];
     const split = hasTools ? splitQwenToolPrompt(messages, tools, toolChoice, { splitHistory: SPLIT_HISTORY_USER_MESSAGE }) : null;
     const splitOutcome = SPLIT_HISTORY_USER_MESSAGE
-        ? assembleSplitHistoryOutcome(messages, prepared.fileEntries, allFiles, { includeClientFiles: !hasTools, twoTurn: split })
+        ? assembleSplitHistoryOutcome(messages, prepared.fileEntries, allFiles, { includeClientFiles: !hasTools, twoTurn: split, toolFormat: hasTools ? 'fence' : 'text' })
         : { used: false, historyMessage: null, historyFiles: [], files: allFiles };
 
     return {
@@ -1494,7 +1475,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
                 const combinedFiles = [...(preparedInput.files || []), ...imageFiles];
                 if (splitHistory && preparedInput.folded) {
-                    const splitOutcome = assembleSplitHistoryOutcome(messages, imageFileEntries, combinedFiles, { includeClientFiles: true });
+                    const splitOutcome = assembleSplitHistoryOutcome(messages, imageFileEntries, combinedFiles, { includeClientFiles: true, toolFormat: 'text' });
                     if (splitOutcome.used) {
                         messageContent = splitOutcome.messageContent;
                         historyMessage = splitOutcome.historyMessage;

@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { normalizeUsage } from '../../src/api/usage.js';
 import { resolveRequestedModel } from '../../src/api/modelMapping.js';
 import { CHAT_MEDIA_MODEL, SSE_COMPLETION_GRACE_MS } from '../../src/config.js';
-import { executeApiRequestWithNodeStreaming, resolveFreshChatInput } from '../../src/api/chat.js';
+import { executeApiRequestWithNodeStreaming, resolveFreshChatInput, buildPayloadV2 } from '../../src/api/chat.js';
 import { createSsePhaseState, applySseChoicePhase } from '../../src/api/reasoning.js';
 import { finalizeParsedToolCalls, toolNames, toolRequiredParams } from '../../src/api/toolCalls.js';
 import { attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
@@ -1022,16 +1022,42 @@ await checkAsync('resolveFreshChatInput forwards historyMessage and historyFiles
     assert.deepEqual(passthrough.historyFiles, [{ id: 'hf2' }]);
 });
 
+check('buildPayloadV2 emits [historyNode, currentNode] for parentId=null, reuses prebuilt historyNode fid, and collapses for non-null parentId', () => {
+    const hf = { id: 'hist-file' };
+    const cf = { id: 'cur-file' };
+    const p1 = buildPayloadV2('cur text', 'qwen3.7-plus', 'chat-1', null, [cf], 'sys', null, null, 't2t', null, null, false, { message: 'hist text', files: [hf] });
+    assert.equal(p1.messages.length, 2);
+    assert.equal(p1.messages[0].role, 'user');
+    assert.equal(p1.messages[0].content, 'hist text');
+    assert.deepEqual(p1.messages[0].files, [hf]);
+    assert.equal(p1.messages[1].content, 'cur text');
+    assert.deepEqual(p1.messages[1].files, [cf]);
+
+    // Prebuilt historyNode passed on retry keeps the exact same fid.
+    const prebuilt = p1.messages[0];
+    const pRetry = buildPayloadV2('nudge text', 'qwen3.7-plus', 'chat-1', null, [cf], 'nudge sys', null, null, 't2t', null, null, false, prebuilt);
+    assert.equal(pRetry.messages.length, 2);
+    assert.equal(pRetry.messages[0], prebuilt);
+    assert.equal(pRetry.messages[0].fid, prebuilt.fid);
+    assert.equal(pRetry.messages[1].content, 'nudge text');
+
+    // Non-null parentId collapses back to a single message.
+    const pChild = buildPayloadV2('cur text', 'qwen3.7-plus', 'chat-1', 'resp-prev', [cf], 'sys', null, null, 't2t', null, null, false, prebuilt);
+    assert.equal(pChild.messages.length, 1);
+    assert.equal(pChild.messages[0].content, 'cur text');
+});
+
 check('chat.js & routes.js wire 2-message split safely for new/stateless chats only', () => {
     const chatSrc = fs.readFileSync(new URL('../../src/api/chat.js', import.meta.url), 'utf8');
     const routesSrc = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
-    assert.ok(chatSrc.includes('function buildUserMessageNode('));
-    assert.ok(chatSrc.includes('historyTurn && typeof historyTurn.message === \'string\' && historyTurn.message && !parentId'));
-    assert.ok(chatSrc.includes('buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn)'));
+    assert.ok(chatSrc.includes('export function buildUserMessageNode('));
+    assert.ok(chatSrc.includes('if (rawHistoryMessage && parentId)'));
+    assert.ok(chatSrc.includes('buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyNode)'));
     assert.ok(routesSrc.includes('Boolean(SPLIT_HISTORY_USER_MESSAGE && isNewQwenChat && !effectiveParentId)'));
+    assert.ok(routesSrc.includes("toolFormat: 'text'"));
 });
 
-const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4 + 2; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation, split-history-wiring
+const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4 + 3; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation, split-history payload + wiring
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

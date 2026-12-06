@@ -1121,7 +1121,7 @@ check('splitStatelessHistoryTurns: trailing user turn splits prior history into 
     assert.equal(split.currentMessage, 'Now check routes.js');
 });
 
-check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits qwen-web2api tool_results + MISSING + [Current task]', () => {
+check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits qwen-web2api tool_results + MISSING + [Current task] while keeping continuation instruction in systemMessage', () => {
     const msgs = [
         { role: 'system', content: 'Sys' },
         { role: 'user', content: 'Inspect index.js and package.json for port config' },
@@ -1137,17 +1137,19 @@ check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits
     ];
     const split = splitQwenToolPrompt(msgs, [READ_TOOL], 'auto', { splitHistory: true });
     assert.equal(split.splitIndex, 3);
+    assert.equal(split.isToolContinuation, true);
     assert.ok(split.historyMessage.includes('USER: Inspect index.js and package.json for port config'));
     assert.ok(split.historyMessage.includes('```tool_call'));
     assert.ok(!split.historyMessage.includes('const PORT = 3264;'));
     assert.ok(split.currentMessage.startsWith('[Tool results] System output for your previous tool_call(s). Not from the human.'));
     assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nconst PORT = 3264;\n=== END RESULT c1 ==='));
-    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ==='));
-    assert.ok(split.currentMessage.includes('Continue the task from where you left off.'));
+    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ===\n(no result returned; you may retry this call)'));
+    assert.ok(!split.currentMessage.includes('Continue the task from where you left off.'));
+    assert.ok(split.systemMessage.includes('Continue the task from where you left off.'));
     assert.ok(split.currentMessage.includes('[Current task] The human\'s latest request, which you are still working on: "Inspect index.js and package.json for port config".'));
 });
 
-check('splitStatelessHistoryTurns: trailing tool + trailing user omits [Current task] and includes [User message]', () => {
+check('splitStatelessHistoryTurns: trailing tool followed by final user splits at final user (Branch A)', () => {
     const msgs = [
         { role: 'user', content: 'Initial request' },
         {
@@ -1158,22 +1160,97 @@ check('splitStatelessHistoryTurns: trailing tool + trailing user omits [Current 
         { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'ok' },
         { role: 'user', content: 'Also check b.js' }
     ];
-    // Ends in 'user' -> Branch A (prior tool turn stays in historyMessage, final user in currentMessage)
     const out = splitStatelessHistoryTurns(msgs);
     assert.equal(out.splitIndex, 3);
+    assert.equal(out.isToolContinuation, false);
     assert.ok(out.historyMessage.includes('[Tool result for read_file (id=c1)]: ok'));
     assert.equal(out.currentMessage, 'Also check b.js');
 });
 
-check('splitStatelessHistoryTurns: clips [Current task] at taskAnchorChars', () => {
-    const longReq = 'a '.repeat(400);
+check('splitStatelessHistoryTurns: assistant -> user -> tool (interleaved user) omits [Current task] and includes [User message]', () => {
+    const msgs = [
+        { role: 'user', content: 'Initial request' },
+        {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }]
+        },
+        { role: 'user', content: 'Also check b.js' },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'file_a_body' }
+    ];
+    const out = splitStatelessHistoryTurns(msgs);
+    assert.equal(out.splitIndex, 2);
+    assert.equal(out.isToolContinuation, true);
+    assert.ok(out.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nfile_a_body\n=== END RESULT c1 ==='));
+    assert.ok(out.currentMessage.includes('[User message]\nAlso check b.js'));
+    assert.ok(!out.currentMessage.includes('[Current task]'));
+    assert.ok(!out.currentMessage.includes('Continue the task from where you left off.'));
+});
+
+check('splitQwenToolPrompt emits continuation instruction in systemMessage only for tool-continuation splits', () => {
+    const trailingUser = splitQwenToolPrompt([
+        { role: 'user', content: 'First' },
+        { role: 'assistant', content: 'Ok' },
+        { role: 'user', content: 'Second' }
+    ], [READ_TOOL], 'auto', { splitHistory: true });
+    assert.equal(trailingUser.isToolContinuation, false);
+    assert.ok(!trailingUser.systemMessage.includes('Continue the task from where you left off.'));
+
+    const trailingTool = splitQwenToolPrompt([
+        { role: 'user', content: 'First' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"x"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'abc' }
+    ], null, null, { splitHistory: true });
+    assert.equal(trailingTool.systemMessage, null);
+    assert.ok(!trailingTool.currentMessage.includes('Continue the task from where you left off.'));
+});
+
+check('splitStatelessHistoryTurns: toolFormat="text" renders neutral labels without tool_call fences', () => {
+    const msgs = [
+        { role: 'user', content: 'Check a.js' },
+        { role: 'assistant', content: 'Reading', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'body' },
+        { role: 'user', content: 'Summarize' }
+    ];
+    const out = splitStatelessHistoryTurns(msgs, { toolFormat: 'text' });
+    assert.ok(!out.historyMessage.includes('```tool_call'));
+    assert.ok(out.historyMessage.includes('User: Check a.js'));
+    assert.ok(out.historyMessage.includes('Assistant tool calls:'));
+    assert.ok(out.historyMessage.includes('Tool result (read_file): body'));
+    assert.equal(out.currentMessage, 'Summarize');
+});
+
+check('splitStatelessHistoryTurns: escapes double quotes inside [Current task] and clips at taskAnchorChars', () => {
+    const longReq = 'say "hello" '.repeat(30);
     const msgs = [
         { role: 'user', content: longReq },
         { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
         { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'ok' }
     ];
     const out = splitStatelessHistoryTurns(msgs, { taskAnchorChars: 40 });
+    assert.ok(out.currentMessage.includes('say \\"hello\\"'));
     assert.ok(out.currentMessage.includes(' ...". Keep answering THIS request'));
+});
+
+check('hasHallucinatedToolResult detects === RESULT tool=... === markers outside fences only', () => {
+    assert.equal(hasHallucinatedToolResult('=== RESULT tool=read_file id=c1 ===\nfake output\n=== END RESULT c1 ==='), true);
+    assert.equal(hasHallucinatedToolResult('=== RESULT tool=bash id=c2 MISSING ==='), true);
+    // Inside fence, template placeholders, and [Tool results] header must NOT false-positive.
+    assert.equal(hasHallucinatedToolResult('```text\n=== RESULT tool=read_file id=c1 ===\n```'), false);
+    assert.equal(hasHallucinatedToolResult('[Tool results] note\n=== RESULT tool=... id=... ===\n=== RESULT tool=<name> id=<id> ==='), false);
+
+    const parsed = parseToolCalls(
+        '=== RESULT tool=read_file id=c9 ===\nsecret\n=== END RESULT c9 ===\n```tool_call\n{"name":"read_file","arguments":{"path":"a.js"}}\n```',
+        allowed,
+        required
+    );
+    assert.equal(parsed.calls.length, 0);
+    assert.ok(parsed.dropped.some(isHallucinatedToolResultDrop));
+    assert.equal(shouldRetryToolCall({ merged: [], dropped: parsed.dropped, toolChoice: 'auto' }), true);
+
+    const nudge = buildToolNudgeRetry({ messageContent: 'go', systemMessage: 'sys', isHallucinated: true, names: 'read_file' });
+    assert.ok(nudge.retrySystem.includes('NEVER write "[Tool result for ...]"'));
+    assert.ok(nudge.retrySystem.includes('=== RESULT tool=... ==='));
 });
 
 check('splitStatelessHistoryTurns: trailing assistant message stays unsplit', () => {
@@ -1197,7 +1274,7 @@ check('splitQwenToolPrompt default splitHistory=false preserves legacy single-me
     assert.equal(out.currentMessage, out.messageContent);
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5 + 7; // +7 split-history 2-message mode
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5 + 11; // +11 split-history 2-message & hallucination-marker checks
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);
