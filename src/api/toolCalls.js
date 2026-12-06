@@ -943,6 +943,15 @@ export function parseToolCalls(text, allowedNames = null, requiredByName = null)
 
     // Ensure indices sequential
     validCalls.forEach((c, i) => { c.index = i; });
+
+    // If the model fabricated `[Tool result for ...]:` outside code fences
+    // (mimicking the flattened prompt history), reject the entire turn so the
+    // proxy retries cleanly rather than leaking fake tool outputs to the client.
+    if (hasHallucinatedToolResult(cleanText)) {
+        dropped.push(`${HALLUCINATED_TOOL_RESULT_PREFIX}: model wrote [Tool result for ...] instead of waiting for tool execution`);
+        validCalls.length = 0;
+    }
+
     return { calls: validCalls, dropped, text: cleanText.trim() };
 }
 
@@ -1258,6 +1267,30 @@ export function forcedToolName(toolChoice) {
 }
 
 const TOOL_CHOICE_VIOLATION = 'tool_choice requires';
+const HALLUCINATED_TOOL_RESULT_PREFIX = 'hallucinated-tool-result';
+// Match column-0 (0-3 spaces) `[Tool result for ...]:` lines while ignoring
+// 4-space indented code blocks and template placeholders (`...`, `<name>`).
+const HALLUCINATED_TOOL_RESULT_LINE = /^ {0,3}\[Tool result for (?!\.\.\.)(?![^\r\n\]]*\(id=\.\.\.\))[^\r\n\]<>]+\]:/m;
+
+/** True when text outside fenced code blocks mimics a prompt `[Tool result for ...]:` line. */
+export function hasHallucinatedToolResult(text) {
+    if (typeof text !== 'string' || !text) return false;
+    const regions = scanFenceRegions(text);
+    if (regions.length === 0) return HALLUCINATED_TOOL_RESULT_LINE.test(text);
+    let outside = '';
+    let cursor = 0;
+    for (const r of regions) {
+        if (r.start > cursor) outside += text.slice(cursor, r.start) + '\n';
+        cursor = Math.max(cursor, r.end);
+    }
+    if (cursor < text.length) outside += text.slice(cursor);
+    return HALLUCINATED_TOOL_RESULT_LINE.test(outside);
+}
+
+/** True for a dropped-call message produced when the model fabricated a tool result. */
+export function isHallucinatedToolResultDrop(message) {
+    return String(message || '').startsWith(HALLUCINATED_TOOL_RESULT_PREFIX);
+}
 
 /** True for a dropped-call message produced by enforceToolChoice(). */
 export function isToolChoiceViolation(message) {
@@ -1286,8 +1319,11 @@ export function enforceToolChoice(calls, toolChoice) {
  * rejected/broken tool calls or explicit tool requirements trigger a retry.
  */
 export function shouldRetryToolCall({ merged = [], dropped = [], toolChoice = null } = {}) {
-    if (Array.isArray(merged) && merged.length > 0) return false;
     if (toolChoice === 'none') return false;
+    // Always retry when the model fabricated `[Tool result for ...]` text, even if
+    // tool calls also appeared in the same contaminated response.
+    if (Array.isArray(dropped) && dropped.some(isHallucinatedToolResultDrop)) return true;
+    if (Array.isArray(merged) && merged.length > 0) return false;
     // tool_choice=required / specific function: always retry aggressively if no call was produced,
     // regardless of whether drops look like soft examples. Check this BEFORE soft-drop detection
     // so "required" is never downgraded to a neutral nudge.

@@ -16,7 +16,8 @@ import {
     parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall,
     enforceToolChoice,
     forcedToolName,
-    softNudgeAllowed
+    softNudgeAllowed,
+    isHallucinatedToolResultDrop
 } from './toolCalls.js';
 import {
     isUnauthorizedResult, isUsableRefreshedToken, pickProxyOwnedQwenPage,
@@ -2012,8 +2013,12 @@ function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolPar
     const nativeCalls = Array.isArray(response.data.native_tool_calls) ? response.data.native_tool_calls : [];
     const nativeDropped = Array.isArray(response.data.native_tool_dropped) ? response.data.native_tool_dropped : [];
     const parsed = parseToolCalls(content, allowedToolNames, requiredToolParams);
+    const hallucinated = parsed.dropped.some(isHallucinatedToolResultDrop);
     // Declared is not enough: a forced tool_choice permits exactly one tool.
-    const choice = enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
+    // Also suppress native calls if the model fabricated `[Tool result for ...]` in text.
+    const choice = hallucinated
+        ? { calls: [], dropped: [] }
+        : enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
     const merged = choice.calls;
     const dropped = [...nativeDropped, ...parsed.dropped, ...choice.dropped];
 
@@ -2179,6 +2184,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             if (canNudgeRetry && retryDecision && !softSkipped && !options.signal?.aborted) {
                 const names = forcedToolName(toolChoice) || Array.from(allowedToolNames).join(', ');
                 const isSoft = retryDecision === 'soft';
+                const isHallucinated = first.textDropped.some(isHallucinatedToolResultDrop);
                 let nudge;
                 if (isSoft) {
                     // Neutral nudge: include a preview of the previous draft (same parent_id
@@ -2189,6 +2195,8 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                         ? `\n\n[Your previous draft response — not yet sent to the user]:\n${prevDraft.slice(0, 2000)}\n`
                         : '\n';
                     nudge = `${draftSection}\nIf you intended to call a tool, resend the response with the tool call JSON in a \`\`\`tool_call block on its own line. If this was only an example or explanation, reply normally without a tool call.`;
+                } else if (isHallucinated) {
+                    nudge = `\n\nIMPORTANT: Your previous attempt wrote "[Tool result for ...]" yourself instead of waiting for real tool execution. NEVER write "[Tool result for ...]" or fabricate tool outputs. If you need to call a tool, respond ONLY with valid \`\`\`tool_call JSON block(s) using one of these tools: ${names}, and stop immediately after the block(s). If no tool is needed, reply normally without any "[Tool result for ...]" text.`;
                 } else {
                     const reason = first.textDropped.length > 0 ? ` Previous attempt was rejected: ${first.textDropped.join('; ')}.` : '';
                     nudge = `\n\nIMPORTANT: Use a tool call now.${reason} Respond ONLY with a valid \`\`\`tool_call JSON block using one of these tools: ${names}.`;

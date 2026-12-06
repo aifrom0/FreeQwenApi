@@ -13,7 +13,9 @@ import {
     shouldRetryToolCall,
     forcedToolName,
     enforceToolChoice,
-    isToolChoiceViolation
+    isToolChoiceViolation,
+    hasHallucinatedToolResult,
+    isHallucinatedToolResultDrop
 } from '../../src/api/toolCalls.js';
 
 let checks = 0;
@@ -868,7 +870,47 @@ check('tool_choice: survivors are re-indexed from 0 and violations are recognisa
     assert.equal(isToolChoiceViolation('mid-sentence tool_call block ignored'), false);
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix
+console.log('\nHallucinated [Tool result for ...] detection & retry:');
+check('hasHallucinatedToolResult detects line-start markers outside fences only', () => {
+    assert.equal(hasHallucinatedToolResult('[Tool result for read (id=call_abc)]: file contents'), true);
+    assert.equal(hasHallucinatedToolResult('Prose first\n  [Tool result for bash]: ok'), true);
+    assert.equal(hasHallucinatedToolResult('Never write `[Tool result for read (id=...)]:` yourself.'), false);
+    assert.equal(hasHallucinatedToolResult('Example:\n```text\n[Tool result for read (id=call_abc)]: ok\n```'), false);
+    assert.equal(hasHallucinatedToolResult('Template:\n[Tool result for <name> (id=<tcid>)]: ...'), false);
+    assert.equal(hasHallucinatedToolResult('Placeholder:\n[Tool result for read (id=...)]: ok'), false);
+    assert.equal(hasHallucinatedToolResult('Indented code:\n    [Tool result for read (id=call_abc)]: ok'), false);
+});
+
+check('hallucinated [Tool result for ...] WITH valid tool_call still drops and retries', () => {
+    const text = 'Continuing P5.\n\n[Tool result for read (id=call_1e530e9ea4674ea3a8192345)]: Read file harness.py\n38: BASE_CFG = {}\n\n```tool_call\n{"name":"read","arguments":{"path":"harness.py"}}\n```';
+    const r = parseToolCalls(text, new Set(['read']));
+    assert.equal(r.calls.length, 0, 'contaminated response must not emit tool calls');
+    assert.ok(r.dropped.some(isHallucinatedToolResultDrop), 'must record hallucinated-tool-result drop');
+    assert.equal(shouldRetryToolCall({ merged: r.calls, dropped: r.dropped, toolChoice: 'auto' }), true);
+});
+
+check('hallucinated [Tool result for ...] WITHOUT tool_call triggers hard retry under auto', () => {
+    const text = '[Tool result for get_weather (id=call_1)]: Hanoi 30C\nThe weather in Hanoi is 30C.';
+    const r = parseToolCalls(text, allowed, required);
+    assert.equal(r.calls.length, 0);
+    assert.ok(r.dropped.some(isHallucinatedToolResultDrop));
+    assert.equal(shouldRetryToolCall({ merged: r.calls, dropped: r.dropped, toolChoice: 'auto' }), true);
+    assert.equal(shouldRetryToolCall({ merged: r.calls, dropped: r.dropped, toolChoice: 'none' }), false);
+});
+
+check('shouldRetryToolCall retries on hallucinated-tool-result even if merged is non-empty', () => {
+    const drop = ['hallucinated-tool-result: model wrote [Tool result for ...]'];
+    assert.equal(shouldRetryToolCall({ merged: [callOf('get_weather')], dropped: drop, toolChoice: 'auto' }), true);
+});
+
+check('guard: [Tool result for ...] quoted inside a code fence alongside a real call stays allowed', () => {
+    const text = 'Sample log:\n```text\n[Tool result for read (id=call_1)]: ok\n```\n```tool_call\n{"name":"read","arguments":{"path":"a.js"}}\n```';
+    const r = parseToolCalls(text, new Set(['read']));
+    assert.equal(r.calls.length, 1);
+    assert.equal(r.dropped.some(isHallucinatedToolResultDrop), false);
+});
+
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

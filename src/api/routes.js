@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, messagesToQwenPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -819,7 +819,10 @@ function resolveToolCalls(result, combinedTools, toolChoice = null) {
     }
     const content = result?.choices?.[0]?.message?.content || '';
     const parsed = parseToolCalls(content, allowed, required);
-    const choice = enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
+    const hallucinated = parsed.dropped.some(isHallucinatedToolResultDrop);
+    const choice = hallucinated
+        ? { calls: [], dropped: [] }
+        : enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
     const calls = normalizeOpenAIToolCalls(choice.calls);
     const dropped = [...(result?.native_tool_dropped || []), ...parsed.dropped, ...choice.dropped];
     // parsed.text is the prose with fence blocks stripped out
@@ -1795,7 +1798,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     if (result.error) {
                         writeProxyError(writeSse, mappedModel || DEFAULT_MODEL, `Error: ${result.error}`, hasStreamedChunks || Boolean(result.quotaLimited), errorTypeForResult(result), errorCodeForResult(result));
                     } else if (captureToolCalls && (toolChoiceRequiresCall(tool_choice)
-                        || (_captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation))))) {
+                        || (_captureDropped.length > 0 && (!_captureCleanText || _captureDropped.some(isToolChoiceViolation) || _captureDropped.some(isHallucinatedToolResultDrop))))) {
                         // The success path above returned, so no valid tool call survived the retry:
                         //  - tool_choice "required"/named demands a call and prose does not satisfy it
                         //    (an agent that gets text here stops without doing the work);
@@ -1895,7 +1898,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 if (dropped.length > 0) logWarn(`Tool calls dropped with no usable calls: ${dropped.join('; ')}`);
                 const toolCallEnforced = Array.isArray(combinedTools) && combinedTools.length > 0 && tool_choice !== 'none';
                 if (toolCallEnforced && (toolChoiceRequiresCall(tool_choice)
-                    || (dropped.length > 0 && (!toolCleanText || dropped.some(isToolChoiceViolation))))) {
+                    || (dropped.length > 0 && (!toolCleanText || dropped.some(isToolChoiceViolation) || dropped.some(isHallucinatedToolResultDrop))))) {
                     // No valid call survived (the success path above returned). A required/named
                     // tool_choice is not satisfied by prose: report it instead of a fake "stop".
                     return res.status(502).json({
