@@ -1121,6 +1121,8 @@ function _toolUseBlock(toolDefs, constraint) {
         'read/search tool first. Listing file names is not reading.\n' +
         '- Never write [Tool result for ...] yourself and never invent a ' +
         'result: emit the block and stop.\n' +
+        '- When a turn supplies [Tool results], retry any call marked MISSING ' +
+        'if still needed and keep answering any request quoted under [Current task].\n' +
         '- Never claim the tools are unavailable or that you lack ' +
         'permission: they are connected and will run.\n' +
         '- NEVER describe tool actions you plan to take without emitting ' +
@@ -1247,14 +1249,25 @@ function _serializeMessages(messages, {
 }
 
 const DEFAULT_TASK_ANCHOR_CHARS = 500;
-const _TOOL_CONTINUATION_SYSTEM = 'Continue the task from where you left off. Call more tools with a ```tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back. Keep answering any request quoted under [Current task]; ignore unrelated earlier topics. You may retry any call whose result is marked MISSING.';
+const _TOOL_CONTINUATION_CUE = 'Continue the task from where you left off. Do not repeat calls you already have results for, and do not echo the results back.';
+// Harnesses (e.g. OpenCode) inject file-watch diffs, loaded AGENTS.md files, reminders,
+// or compaction checkpoints as synthetic `role: 'user'` messages; skip them when locating
+// the human's actual latest request.
+const _HARNESS_NOTICE_BLOCK_RE = /<(system-update|system-reminder|system_instruction|conversation-checkpoint)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const _HARNESS_NOTICE_PREFIX_RE = /^(?:<(?:system-update|system-reminder|system_instruction|conversation-checkpoint)\b[^>]*>|Instructions from:\s*\S+)/i;
+
+function _stripHarnessNotices(rawText) {
+    const cleaned = String(rawText || '').replace(_HARNESS_NOTICE_BLOCK_RE, '').trim();
+    if (!cleaned || _HARNESS_NOTICE_PREFIX_RE.test(cleaned)) return '';
+    return cleaned.replace(/\s+/g, ' ').trim();
+}
 
 function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS) {
     if (!limit || limit <= 0 || !Array.isArray(historyMessages)) return '';
     for (let i = historyMessages.length - 1; i >= 0; i--) {
         const m = historyMessages[i];
         if (!m || m.role !== 'user') continue;
-        const text = _stringifyContent(m.content).replace(/\s+/g, ' ').trim();
+        const text = _stripHarnessNotices(_stringifyContent(m.content));
         if (!text) continue;
         const rawClipped = text.length > limit ? `${text.slice(0, limit).trimEnd()} ...` : text;
         const clipped = rawClipped.replace(/"/g, '\\"');
@@ -1296,7 +1309,7 @@ function _formatToolContinuationTurn(messages, tailItems, prevAssistant, history
     const userPart = userParts.length > 0 ? `\n\n[User message]\n${userParts.join('\n\n')}` : '';
     const taskAnchor = userParts.length === 0 ? _findTaskAnchorText(historyMessages, taskAnchorChars) : '';
     return `[Tool results] System output for your previous tool_call(s). Not from the human.\n\n`
-        + `${results}${userPart}${taskAnchor}`;
+        + `${results}${userPart}\n\n${_TOOL_CONTINUATION_CUE}${taskAnchor}`;
 }
 
 /**
@@ -1423,9 +1436,6 @@ export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, 
 
     if (toolBlock) {
         systemParts.push(toolBlock);
-        if (twoTurn.historyMessage && twoTurn.isToolContinuation) {
-            systemParts.push(_TOOL_CONTINUATION_SYSTEM);
-        }
         systemParts.push(_TOOL_REMINDER.trim());
     }
 

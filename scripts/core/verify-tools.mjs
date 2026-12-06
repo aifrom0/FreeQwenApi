@@ -1121,7 +1121,7 @@ check('splitStatelessHistoryTurns: trailing user turn splits prior history into 
     assert.equal(split.currentMessage, 'Now check routes.js');
 });
 
-check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits qwen-web2api tool_results + MISSING + [Current task] while keeping continuation instruction in systemMessage', () => {
+check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits neutral continuation cue + MISSING + [Current task] while keeping static rules in systemMessage', () => {
     const msgs = [
         { role: 'system', content: 'Sys' },
         { role: 'user', content: 'Inspect index.js and package.json for port config' },
@@ -1144,10 +1144,10 @@ check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits
     assert.ok(split.currentMessage.startsWith('[Tool results] System output for your previous tool_call(s). Not from the human.'));
     assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nconst PORT = 3264;\n=== END RESULT c1 ==='));
     assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ===\n(no result was returned)'));
-    assert.ok(!split.currentMessage.includes('Continue the task from where you left off.'));
-    assert.ok(!split.currentMessage.includes('Keep answering'));
-    assert.ok(split.systemMessage.includes('Continue the task from where you left off.'));
-    assert.ok(split.systemMessage.includes('Keep answering any request quoted under [Current task]'));
+    assert.ok(split.currentMessage.includes('Continue the task from where you left off. Do not repeat calls you already have results for, and do not echo the results back.'));
+    assert.ok(!split.currentMessage.includes('```tool_call'));
+    assert.ok(split.systemMessage.includes('When a turn supplies [Tool results], retry any call marked MISSING'));
+    assert.ok(split.systemMessage.includes('keep answering any request quoted under [Current task]'));
     assert.ok(split.currentMessage.includes('[Current task] The human\'s latest request: "Inspect index.js and package.json for port config".'));
 });
 
@@ -1186,25 +1186,34 @@ check('splitStatelessHistoryTurns: assistant -> user -> tool (interleaved user) 
     assert.ok(out.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nfile_a_body\n=== END RESULT c1 ==='));
     assert.ok(out.currentMessage.includes('[User message]\nAlso check b.js'));
     assert.ok(!out.currentMessage.includes('[Current task]'));
-    assert.ok(!out.currentMessage.includes('Continue the task from where you left off.'));
+    assert.ok(out.currentMessage.includes('Continue the task from where you left off.'));
 });
 
-check('splitQwenToolPrompt emits continuation instruction in systemMessage only for tool-continuation splits', () => {
+check('splitQwenToolPrompt keeps systemMessage invariant between trailing-user and trailing-tool turns', () => {
     const trailingUser = splitQwenToolPrompt([
+        { role: 'system', content: 'Sys' },
         { role: 'user', content: 'First' },
         { role: 'assistant', content: 'Ok' },
         { role: 'user', content: 'Second' }
     ], [READ_TOOL], 'auto', { splitHistory: true });
-    assert.equal(trailingUser.isToolContinuation, false);
-    assert.ok(!trailingUser.systemMessage.includes('Continue the task from where you left off.'));
-
-    const trailingTool = splitQwenToolPrompt([
+    const trailingToolSameSys = splitQwenToolPrompt([
+        { role: 'system', content: 'Sys' },
         { role: 'user', content: 'First' },
         { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"x"}' } }] },
         { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'abc' }
-    ], null, null, { splitHistory: true });
-    assert.equal(trailingTool.systemMessage, null);
-    assert.ok(!trailingTool.currentMessage.includes('Continue the task from where you left off.'));
+    ], [READ_TOOL], 'auto', { splitHistory: true });
+    assert.equal(trailingUser.isToolContinuation, false);
+    assert.equal(trailingToolSameSys.isToolContinuation, true);
+    assert.equal(trailingUser.systemMessage, trailingToolSameSys.systemMessage);
+
+    const trailingToolNoTools = splitQwenToolPrompt([
+        { role: 'user', content: 'First' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"x"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'abc' }
+    ], null, null, { splitHistory: true, toolFormat: 'text' });
+    assert.equal(trailingToolNoTools.systemMessage, null);
+    assert.equal(trailingToolNoTools.splitIndex, -1);
+    assert.ok(!trailingToolNoTools.currentMessage.includes('Continue the task from where you left off.'));
 });
 
 check('splitStatelessHistoryTurns: toolFormat="text" renders neutral labels without tool_call fences and leaves trailing tool unsplit', () => {
@@ -1238,6 +1247,44 @@ check('splitStatelessHistoryTurns: escapes double quotes inside [Current task] a
     const out = splitStatelessHistoryTurns(msgs, { taskAnchorChars: 40 });
     assert.ok(out.currentMessage.includes('say \\"hello\\"'));
     assert.ok(out.currentMessage.endsWith(' ...".'));
+});
+
+check('splitStatelessHistoryTurns: skips harness <system-update>/<system-reminder>/Instructions from/<conversation-checkpoint> wrappers when finding [Current task]', () => {
+    const msgs = [
+        { role: 'user', content: 'Run multi-account live test and report back' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'ok' },
+        { role: 'user', content: 'Instructions from: D:\\Project\\qwen-web2api\\live\\AGENTS.md\n# live/\nYou are the execution model.' },
+        { role: 'user', content: '<system-update>\nThe instructions from AGENTS.md changed.\n```diff\n+foo\n```\n</system-update>' },
+        { role: 'user', content: '<system-reminder>Use tools carefully</system-reminder>' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{"path":"b.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c2', name: 'read_file', content: 'body' }
+    ];
+    const out = splitStatelessHistoryTurns(msgs);
+    assert.ok(out.currentMessage.includes('[Current task] The human\'s latest request: "Run multi-account live test and report back".'));
+    assert.ok(!out.currentMessage.includes('<system-update>'));
+    assert.ok(!out.currentMessage.includes('<system-reminder>'));
+    assert.ok(!out.currentMessage.includes('Instructions from:'));
+
+    // Inline <system-reminder> prefix alongside real user text strips only the notice tag.
+    const mixed = [
+        { role: 'user', content: '<system-reminder>Reminder text</system-reminder>\nInspect index.js' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c3', type: 'function', function: { name: 'read_file', arguments: '{"path":"index.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c3', name: 'read_file', content: 'ok' }
+    ];
+    const outMixed = splitStatelessHistoryTurns(mixed);
+    assert.ok(outMixed.currentMessage.includes('[Current task] The human\'s latest request: "Inspect index.js".'));
+
+    // Post-compaction session with only checkpoint + synthetic instructions -> omit [Current task] completely.
+    const onlyNotice = [
+        { role: 'user', content: '<conversation-checkpoint>\nSummary of earlier work\n</conversation-checkpoint>' },
+        { role: 'user', content: 'Instructions from: D:\\Project\\qwen-web2api\\live\\AGENTS.md\n# live/' },
+        { role: 'user', content: '<system-update>AGENTS.md diff</system-update>' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c4', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c4', name: 'read_file', content: 'ok' }
+    ];
+    const outOnlyNotice = splitStatelessHistoryTurns(onlyNotice);
+    assert.ok(!outOnlyNotice.currentMessage.includes('[Current task]'));
 });
 
 check('hasHallucinatedToolResult detects === RESULT tool=... === markers outside fences only', () => {
@@ -1282,7 +1329,7 @@ check('splitQwenToolPrompt default splitHistory=false preserves legacy single-me
     assert.equal(out.currentMessage, out.messageContent);
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5 + 11; // +11 split-history 2-message & hallucination-marker checks
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5 + 12; // +12 split-history 2-message & hallucination-marker checks
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);
