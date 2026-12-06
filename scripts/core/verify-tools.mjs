@@ -11,6 +11,7 @@ import {
     toolRequiredParams,
     messagesToQwenPrompt,
     splitQwenToolPrompt,
+    splitStatelessHistoryTurns,
     buildToolNudgeRetry,
     toolNames,
     shouldRetryToolCall,
@@ -1087,7 +1088,116 @@ check('routes.js wiring uses splitQwenToolPrompt and drops legacy prompt-in-cont
     assert.ok(routesSrc.includes('splitQwenToolPrompt('));
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result, +6 system_message split & nudge, +5 review-2 fixes & wiring
+check('splitStatelessHistoryTurns: single user turn stays unsplit', () => {
+    const out = splitStatelessHistoryTurns([
+        { role: 'system', content: 'Be helpful.' },
+        { role: 'user', content: 'Hello!' }
+    ]);
+    assert.equal(out.historyMessage, null);
+    assert.equal(out.currentMessage, null);
+    assert.equal(out.splitIndex, -1);
+});
+
+check('splitStatelessHistoryTurns: trailing user turn splits prior history into messages[0] and keeps last user verbatim', () => {
+    const msgs = [
+        { role: 'system', content: 'Sys' },
+        { role: 'user', content: 'Check index.js' },
+        {
+            role: 'assistant',
+            content: 'Reading index.js',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"index.js"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'port = 3264' },
+        { role: 'assistant', content: 'Port is 3264.' },
+        { role: 'user', content: 'Now check routes.js' }
+    ];
+    const split = splitQwenToolPrompt(msgs, [READ_TOOL], 'auto', { splitHistory: true });
+    assert.equal(split.splitIndex, 5);
+    assert.ok(split.systemMessage.includes('Sys') && split.systemMessage.includes('# Tool Use'));
+    assert.ok(split.historyMessage.includes('USER: Check index.js'));
+    assert.ok(split.historyMessage.includes('[Tool result for read_file (id=c1)]: port = 3264'));
+    assert.ok(split.historyMessage.includes('[Assistant]: Port is 3264.'));
+    assert.ok(!split.historyMessage.includes('Now check routes.js'));
+    assert.equal(split.currentMessage, 'Now check routes.js');
+});
+
+check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits qwen-web2api tool_results + MISSING + [Current task]', () => {
+    const msgs = [
+        { role: 'system', content: 'Sys' },
+        { role: 'user', content: 'Inspect index.js and package.json for port config' },
+        {
+            role: 'assistant',
+            content: 'Let me read both.',
+            tool_calls: [
+                { id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"index.js"}' } },
+                { id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{"path":"package.json"}' } }
+            ]
+        },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'const PORT = 3264;' }
+    ];
+    const split = splitQwenToolPrompt(msgs, [READ_TOOL], 'auto', { splitHistory: true });
+    assert.equal(split.splitIndex, 3);
+    assert.ok(split.historyMessage.includes('USER: Inspect index.js and package.json for port config'));
+    assert.ok(split.historyMessage.includes('```tool_call'));
+    assert.ok(!split.historyMessage.includes('const PORT = 3264;'));
+    assert.ok(split.currentMessage.startsWith('[Tool results] System output for your previous tool_call(s). Not from the human.'));
+    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nconst PORT = 3264;\n=== END RESULT c1 ==='));
+    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ==='));
+    assert.ok(split.currentMessage.includes('Continue the task from where you left off.'));
+    assert.ok(split.currentMessage.includes('[Current task] The human\'s latest request, which you are still working on: "Inspect index.js and package.json for port config".'));
+});
+
+check('splitStatelessHistoryTurns: trailing tool + trailing user omits [Current task] and includes [User message]', () => {
+    const msgs = [
+        { role: 'user', content: 'Initial request' },
+        {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }]
+        },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'ok' },
+        { role: 'user', content: 'Also check b.js' }
+    ];
+    // Ends in 'user' -> Branch A (prior tool turn stays in historyMessage, final user in currentMessage)
+    const out = splitStatelessHistoryTurns(msgs);
+    assert.equal(out.splitIndex, 3);
+    assert.ok(out.historyMessage.includes('[Tool result for read_file (id=c1)]: ok'));
+    assert.equal(out.currentMessage, 'Also check b.js');
+});
+
+check('splitStatelessHistoryTurns: clips [Current task] at taskAnchorChars', () => {
+    const longReq = 'a '.repeat(400);
+    const msgs = [
+        { role: 'user', content: longReq },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
+        { role: 'tool', tool_call_id: 'c1', name: 'read_file', content: 'ok' }
+    ];
+    const out = splitStatelessHistoryTurns(msgs, { taskAnchorChars: 40 });
+    assert.ok(out.currentMessage.includes(' ...". Keep answering THIS request'));
+});
+
+check('splitStatelessHistoryTurns: trailing assistant message stays unsplit', () => {
+    const out = splitStatelessHistoryTurns([
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello!' }
+    ]);
+    assert.equal(out.historyMessage, null);
+    assert.equal(out.splitIndex, -1);
+});
+
+check('splitQwenToolPrompt default splitHistory=false preserves legacy single-message shape', () => {
+    const msgs = [
+        { role: 'user', content: 'First' },
+        { role: 'assistant', content: 'Second' },
+        { role: 'user', content: 'Third' }
+    ];
+    const out = splitQwenToolPrompt(msgs, [READ_TOOL]);
+    assert.equal(out.historyMessage, null);
+    assert.equal(out.splitIndex, -1);
+    assert.equal(out.currentMessage, out.messageContent);
+});
+
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 5 + 7; // +7 split-history 2-message mode
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

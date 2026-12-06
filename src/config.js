@@ -67,6 +67,10 @@ export const TOOL_SOFT_NUDGE = (process.env.TOOL_SOFT_NUDGE || 'bare').trim().to
 // Opt-in: map an unsupported model name on /chat/completions to DEFAULT_MODEL (with a warning)
 // instead of a 400. Useful for clients that send title/summary requests with their own model name.
 export const FALLBACK_UNKNOWN_MODEL = toBoolean(process.env.FALLBACK_UNKNOWN_MODEL);
+// Opt-in: split stateless multi-turn requests (e.g. OpenCode/Cline) into two Qwen user messages
+// `[historyMessage, currentTurnMessage]` instead of flattening the entire transcript into one.
+// Tool instructions/schemas still stay in `payload.system_message`.
+export const SPLIT_HISTORY_USER_MESSAGE = toBoolean(process.env.SPLIT_HISTORY_USER_MESSAGE);
 
 // --- Paths (relative to project root) --------------------------------------
 export const SESSION_DIR = process.env.SESSION_DIR || 'session';

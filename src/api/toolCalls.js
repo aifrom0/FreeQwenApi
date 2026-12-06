@@ -1234,17 +1234,154 @@ function _serializeMessages(messages, {
     return { systemParts, bodyParts };
 }
 
+const DEFAULT_TASK_ANCHOR_CHARS = 500;
+
+function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS) {
+    if (!limit || limit <= 0 || !Array.isArray(historyMessages)) return '';
+    for (let i = historyMessages.length - 1; i >= 0; i--) {
+        const m = historyMessages[i];
+        if (!m || m.role !== 'user') continue;
+        const text = _stringifyContent(m.content).replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        const clipped = text.length > limit ? `${text.slice(0, limit).trimEnd()} ...` : text;
+        return `\n\n[Current task] The human's latest request, which you are still working on: "${clipped}". Keep answering THIS request; ignore unrelated earlier topics in any attached history.`;
+    }
+    return '';
+}
+
+function _formatToolContinuationTurn(messages, tailItems, prevAssistant, historyMessages, taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS) {
+    const idToName = _buildIdToNameMap(messages);
+    const blocks = [];
+    const userParts = [];
+    const seenIds = new Set();
+
+    for (const item of tailItems) {
+        const { m, role } = item;
+        const content = _stringifyContent(m.content);
+        if (role === 'tool') {
+            const tcid = String(m.tool_call_id || '');
+            const name = m.name || idToName[tcid] || 'tool';
+            if (tcid) seenIds.add(tcid);
+            blocks.push(`=== RESULT tool=${name} id=${tcid} ===\n${content}\n=== END RESULT ${tcid} ===`);
+        } else if (content && content.trim()) {
+            userParts.push(content);
+        }
+    }
+
+    if (prevAssistant && Array.isArray(prevAssistant.tool_calls)) {
+        for (const tc of prevAssistant.tool_calls) {
+            const tcid = String(tc?.id || '');
+            if (tcid && !seenIds.has(tcid)) {
+                const name = tc?.function?.name || 'tool';
+                blocks.push(`=== RESULT tool=${name} id=${tcid} MISSING ===`);
+            }
+        }
+    }
+
+    const results = blocks.join('\n\n');
+    const userPart = userParts.length > 0 ? `[User message]\n${userParts.join('\n\n')}\n\n` : '';
+    const taskAnchor = userParts.length === 0 ? _findTaskAnchorText(historyMessages, taskAnchorChars) : '';
+    return `[Tool results] System output for your previous tool_call(s). Not from the human.\n\n`
+        + `${results}\n\n`
+        + `${userPart}`
+        + `Continue the task from where you left off. Call more tools with a \`\`\`tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back.`
+        + `${taskAnchor}`;
+}
+
+/**
+ * Split multi-turn stateless OpenAI `messages` into `[historyMessage, currentMessage]`
+ * for Qwen's 2-user-message support (`messages: [history, current]`):
+ * - When the last non-system message is `user`, put everything prior into `historyMessage`
+ *   and keep the final `user` turn verbatim as `currentMessage`.
+ * - When it ends with `tool` result(s) (OpenCode/Cline agent loop), put turns up through
+ *   the last `assistant` (including its `tool_call` blocks) into `historyMessage`, and
+ *   format the trailing `tool` results + continuation prompt + `[Current task]` anchor
+ *   (ported from qwen-web2api session mode) as `currentMessage`.
+ *
+ * @returns {{ historyMessage: string|null, currentMessage: string|null, splitIndex: number }}
+ */
+export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS } = {}) {
+    const indexed = [];
+    for (let i = 0; i < (messages || []).length; i++) {
+        const m = messages[i];
+        if (!m || typeof m !== 'object') continue;
+        const role = m.role || 'user';
+        if (role === 'system' || role === 'developer') continue;
+        indexed.push({ m, idx: i, role });
+    }
+    if (indexed.length <= 1) {
+        return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+    }
+
+    const last = indexed[indexed.length - 1];
+    if (last.role === 'user') {
+        const splitIndex = last.idx;
+        const historyMsgs = messages.slice(0, splitIndex);
+        const historyMessage = _serializeMessages(historyMsgs, {
+            prefixUser: true,
+            inlineSystem: false
+        }).bodyParts.filter(Boolean).join('\n\n');
+        const currentMessage = _stringifyContent(last.m.content);
+        if (!historyMessage) {
+            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+        }
+        return { historyMessage, currentMessage, splitIndex };
+    }
+
+    if (last.role === 'tool') {
+        let lastAssistantPos = -1;
+        for (let k = indexed.length - 1; k >= 0; k--) {
+            if (indexed[k].role === 'assistant') {
+                lastAssistantPos = k;
+                break;
+            }
+        }
+        let tailStartPos;
+        if (lastAssistantPos >= 0) {
+            tailStartPos = lastAssistantPos + 1;
+        } else {
+            tailStartPos = indexed.length - 1;
+            while (tailStartPos > 0 && indexed[tailStartPos - 1].role === 'tool') {
+                tailStartPos--;
+            }
+        }
+        if (tailStartPos <= 0 || tailStartPos >= indexed.length) {
+            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+        }
+
+        const splitIndex = indexed[tailStartPos].idx;
+        const historyMsgs = messages.slice(0, splitIndex);
+        const historyMessage = _serializeMessages(historyMsgs, {
+            prefixUser: true,
+            inlineSystem: false
+        }).bodyParts.filter(Boolean).join('\n\n');
+        if (!historyMessage) {
+            return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+        }
+
+        const prevAssistant = lastAssistantPos >= 0 ? indexed[lastAssistantPos].m : null;
+        const tailItems = indexed.slice(tailStartPos);
+        const currentMessage = _formatToolContinuationTurn(messages, tailItems, prevAssistant, historyMsgs, taskAnchorChars);
+        return { historyMessage, currentMessage, splitIndex };
+    }
+
+    return { historyMessage: null, currentMessage: null, splitIndex: -1 };
+}
+
 /**
  * Split OpenAI messages + tools into `systemMessage` (all system/developer
  * instructions, `# Tool Use` schema/rules, and the tool reminder) and
  * `messageContent` (only conversation turns — no tool instructions).
+ * When `splitHistory: true`, multi-turn conversations also produce `historyMessage`,
+ * `currentMessage`, and `splitIndex` for Qwen's 2-message `[history, current]` mode.
  *
  * @param {Array}  messages      - OpenAI messages array
  * @param {Array}  [tools]       - OpenAI tools array (optional)
  * @param {*}      [tool_choice] - OpenAI tool_choice value (optional)
- * @returns {{ systemMessage: string|null, messageContent: string }}
+ * @param {Object} [options]     - Optional `{ splitHistory, taskAnchorChars }`
+ * @returns {{ systemMessage: string|null, messageContent: string, historyMessage: string|null, currentMessage: string, splitIndex: number }}
  */
-export function splitQwenToolPrompt(messages, tools = null, tool_choice = null) {
+export function splitQwenToolPrompt(messages, tools = null, tool_choice = null, { splitHistory = false, taskAnchorChars = DEFAULT_TASK_ANCHOR_CHARS } = {}) {
     const toolBlock = _buildToolUseBlock(tools, tool_choice);
     const nonSystemMessages = (messages || []).filter(m => {
         if (!m || typeof m !== 'object') return false;
@@ -1265,7 +1402,16 @@ export function splitQwenToolPrompt(messages, tools = null, tool_choice = null) 
 
     const systemMessage = systemParts.filter(Boolean).join('\n\n') || null;
     const messageContent = bodyParts.filter(Boolean).join('\n\n');
-    return { systemMessage, messageContent };
+    const twoTurn = splitHistory
+        ? splitStatelessHistoryTurns(messages, { taskAnchorChars })
+        : { historyMessage: null, currentMessage: null, splitIndex: -1 };
+    return {
+        systemMessage,
+        messageContent,
+        historyMessage: twoTurn.historyMessage,
+        currentMessage: twoTurn.historyMessage ? twoTurn.currentMessage : messageContent,
+        splitIndex: twoTurn.historyMessage ? twoTurn.splitIndex : -1
+    };
 }
 
 function _quoteAsTextFence(text) {

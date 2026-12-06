@@ -887,10 +887,29 @@ export async function resolveAuthToken(browserContext) {
     return authToken ? { id: 'browser', token: authToken, source: 'browser' } : null;
 }
 
-function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMessage, tools, toolChoice, chatType = 't2t', size = null, reasoningMode = null, hasDeclaredTools = false) {
+function buildUserMessageNode(messageContent, model, parentId, files, chatType, featureConfig) {
     const userMessageId = crypto.randomUUID();
     const assistantChildId = crypto.randomUUID();
+    return {
+        id: null,
+        fid: userMessageId,
+        parentId, parent_id: parentId,
+        childrenIds: [assistantChildId],
+        role: 'user',
+        content: messageContent,
+        user_action: 'chat',
+        files: files || [],
+        timestamp: Math.floor(Date.now() / 1000),
+        models: [model],
+        model: '',
+        chat_type: chatType,
+        feature_config: { ...featureConfig },
+        extra: { meta: { subChatType: chatType } },
+        sub_chat_type: chatType
+    };
+}
 
+function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMessage, tools, toolChoice, chatType = 't2t', size = null, reasoningMode = null, hasDeclaredTools = false, historyTurn = null) {
     const isVideo = chatType === 't2v';
     const hasCustomTools = Boolean(hasDeclaredTools || (Array.isArray(tools) && tools.length > 0));
 
@@ -913,23 +932,13 @@ function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMe
     // default Auto config above stays byte-for-byte unchanged.
     applyFeatureConfigMode(featureConfig, reasoningMode);
 
-    const newMessage = {
-        id: null,
-        fid: userMessageId,
-        parentId, parent_id: parentId,
-        childrenIds: [assistantChildId],
-        role: 'user',
-        content: messageContent,
-        user_action: 'chat',
-        files: files || [],
-        timestamp: Math.floor(Date.now() / 1000),
-        models: [model],
-        model: '',
-        chat_type: chatType,
-        feature_config: featureConfig,
-        extra: { meta: { subChatType: chatType } },
-        sub_chat_type: chatType
-    };
+    const newMessage = buildUserMessageNode(messageContent, model, parentId, files, chatType, featureConfig);
+    const messagesPayload = (historyTurn && typeof historyTurn.message === 'string' && historyTurn.message && !parentId)
+        ? [
+            buildUserMessageNode(historyTurn.message, model, parentId, historyTurn.files || [], chatType, featureConfig),
+            newMessage
+        ]
+        : [newMessage];
 
     const payload = {
         stream: !isVideo,
@@ -941,7 +950,7 @@ function buildPayloadV2(messageContent, model, chatId, parentId, files, systemMe
         chat_mode: 'normal',
         model,
         parent_id: parentId,
-        messages: [newMessage],
+        messages: messagesPayload,
         timestamp: Math.floor(Date.now() / 1000)
     };
 
@@ -1982,9 +1991,17 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
 // re-attaches them. Legacy callers fall back to the single message.
 export async function resolveFreshChatInput(options, message, files) {
     if (typeof options.prepareFreshChat !== 'function') {
+        const freshHistoryMessage = options.freshHistoryMessage !== undefined
+            ? options.freshHistoryMessage
+            : options.historyMessage;
+        const freshHistoryFiles = options.freshHistoryFiles !== undefined
+            ? options.freshHistoryFiles
+            : options.historyFiles;
         return {
             message: options.freshChatMessage || message,
             ...(options.freshSystemMessage !== undefined ? { systemMessage: options.freshSystemMessage } : {}),
+            ...(freshHistoryMessage !== undefined ? { historyMessage: freshHistoryMessage } : {}),
+            ...(freshHistoryFiles !== undefined ? { historyFiles: freshHistoryFiles } : {}),
             files,
             options
         };
@@ -1999,6 +2016,8 @@ export async function resolveFreshChatInput(options, message, files) {
     return {
         message: rebuilt.message,
         ...(rebuilt.systemMessage !== undefined ? { systemMessage: rebuilt.systemMessage } : {}),
+        ...(rebuilt.historyMessage !== undefined ? { historyMessage: rebuilt.historyMessage } : {}),
+        ...(rebuilt.historyFiles !== undefined ? { historyFiles: rebuilt.historyFiles } : {}),
         files: rebuilt.files,
         // Later retries reuse this input instead of uploading everything again.
         options: {
@@ -2006,6 +2025,8 @@ export async function resolveFreshChatInput(options, message, files) {
             prepareFreshChat: null,
             freshChatMessage: rebuilt.message,
             ...(rebuilt.systemMessage !== undefined ? { freshSystemMessage: rebuilt.systemMessage } : {}),
+            ...(rebuilt.historyMessage !== undefined ? { freshHistoryMessage: rebuilt.historyMessage } : {}),
+            ...(rebuilt.historyFiles !== undefined ? { freshHistoryFiles: rebuilt.historyFiles } : {}),
             tokenObj: rebuilt.tokenObj || options.tokenObj
         }
     };
@@ -2047,7 +2068,12 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
         if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
         if (input.error) return { error: `Retry on a new chat failed: ${input.error}`, status: 502, chatId };
         const nextSystemMessage = input.systemMessage !== undefined ? input.systemMessage : systemMessage;
-        return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, input.options);
+        const nextOptions = {
+            ...input.options,
+            ...(input.historyMessage !== undefined ? { historyMessage: input.historyMessage } : {}),
+            ...(input.historyFiles !== undefined ? { historyFiles: input.historyFiles } : {})
+        };
+        return sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage, chatType, size, waitForCompletion, retryCount + 1, onChunk, nextOptions);
     };
     // Silent WAF rejection: the body carries FAIL_SYS_*/RGV587/
     // _____tmd_____/punish but no captcha is visible in the tab. Never pop up,
@@ -2304,7 +2330,17 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
         const requiredToolParams = allowedToolNames ? toolRequiredParams(validationTools) : null;
         const hasDeclaredTools = Boolean(allowedToolNames && allowedToolNames.size > 0);
 
-        const payload = buildPayloadV2(messageContent, model, chatId, parentId, files, systemMessage, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools);
+        const rawHistoryMessage = (typeof options.historyMessage === 'string' && options.historyMessage.trim())
+            ? options.historyMessage
+            : null;
+        const rawHistoryFiles = Array.isArray(options.historyFiles) ? options.historyFiles : [];
+        const useTwoMessages = Boolean(rawHistoryMessage && !parentId);
+        const historyTurn = useTwoMessages ? { message: rawHistoryMessage, files: rawHistoryFiles } : null;
+        const effectiveFiles = useTwoMessages
+            ? (files || [])
+            : [...rawHistoryFiles, ...(files || [])];
+
+        const payload = buildPayloadV2(messageContent, model, chatId, parentId, effectiveFiles, systemMessage, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn);
         logDebug('=== PAYLOAD V2 ===\n' + JSON.stringify(payload, null, 2));
         logDebug(`Sending message to chat ${chatId} with parent_id: ${parentId || 'null'}`);
 
@@ -2345,7 +2381,7 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
                     names,
                     dropped: first.textDropped
                 });
-                const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, files, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools);
+                const retryPayload = buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn);
                 logWarn(`Tool call missing/broken; retrying once with ${isSoft ? 'soft' : 'hard'} nudge. dropped=${first.textDropped.join('; ') || 'none'}`);
                 options = { ...options, _toolRetryDone: true };
                 const nudgeStartedAt = Date.now();

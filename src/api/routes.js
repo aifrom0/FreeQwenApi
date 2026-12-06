@@ -4,10 +4,10 @@ import { getAuthenticationStatus, getBrowserContext, ensureBrowserConnection } f
 import { checkAuthentication } from '../browser/auth.js';
 import { logInfo, logError, logDebug, logWarn } from '../logger/index.js';
 import { resolveRequestedModel } from './modelMapping.js';
-import { getStsToken, uploadFileToQwen, prepareOpenAIImages } from './fileUpload.js';
+import { getStsToken, uploadFileToQwen, prepareOpenAIImages, partitionFilesBySplitIndex } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
-import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL } from '../config.js';
+import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE } from '../config.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, splitStatelessHistoryTurns, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -405,6 +405,25 @@ function cloneMessages(messages) {
         : msg));
 }
 
+function assembleSplitHistoryOutcome(messages, fileEntries, fallbackFiles, { includeClientFiles = false, twoTurn = null } = {}) {
+    const resolved = twoTurn || splitStatelessHistoryTurns(messages);
+    const partitioned = partitionFilesBySplitIndex(fileEntries, messages, resolved.splitIndex, { includeClientFiles });
+    const canUseSplit = Boolean(
+        resolved.historyMessage
+        && (resolved.currentMessage.trim().length > 0 || partitioned.currentFiles.length > 0)
+    );
+    if (!canUseSplit) {
+        return { used: false, historyMessage: null, historyFiles: [], files: fallbackFiles };
+    }
+    return {
+        used: true,
+        messageContent: resolved.currentMessage,
+        historyMessage: resolved.historyMessage,
+        historyFiles: partitioned.historyFiles,
+        files: partitioned.currentFiles
+    };
+}
+
 // A retry that switches to a brand-new Qwen chat has neither the history nor its
 // attachments there: rebuild both from the client's original messages.
 async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal }) {
@@ -416,11 +435,18 @@ async function buildFreshChatInput(originalMessages, { tools, toolChoice, signal
     // Attachments the client passed ready-made in messages[].files.
     const clientFiles = hasTools ? [] : messages.filter(m => m?.role === 'user').flatMap(m => m.files || []);
     const uniqueClientFiles = [...new Map(clientFiles.map(f => [f?.id || f?.url || f, f])).values()];
-    const split = hasTools ? splitQwenToolPrompt(messages, tools, toolChoice) : null;
+    const allFiles = [...uniqueClientFiles, ...prepared.files];
+    const split = hasTools ? splitQwenToolPrompt(messages, tools, toolChoice, { splitHistory: SPLIT_HISTORY_USER_MESSAGE }) : null;
+    const splitOutcome = SPLIT_HISTORY_USER_MESSAGE
+        ? assembleSplitHistoryOutcome(messages, prepared.fileEntries, allFiles, { includeClientFiles: !hasTools, twoTurn: split })
+        : { used: false, historyMessage: null, historyFiles: [], files: allFiles };
+
     return {
-        message: hasTools ? split.messageContent : buildStatelessTranscript(messages),
+        message: splitOutcome.used ? splitOutcome.messageContent : (hasTools ? split.messageContent : buildStatelessTranscript(messages)),
+        historyMessage: splitOutcome.historyMessage,
+        historyFiles: splitOutcome.historyFiles,
         systemMessage: hasTools ? split.systemMessage : extractSystemMessage(messages),
-        files: [...uniqueClientFiles, ...prepared.files],
+        files: splitOutcome.files,
         tokenObj: prepared.tokenObj
     };
 }
@@ -1412,6 +1438,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             // When creating a brand-new Qwen chat (e.g. stateless or tool-calling
             // requests), include attachments from earlier history turns too.
             let imageFiles = [];
+            let imageFileEntries = [];
             let attachmentTokenObj = null;
             const isNewQwenChat = isMeta || !resolveQwenChatId(effectiveChatId);
             // Continuing a Qwen chat uploads only this turn. Keep the untouched
@@ -1427,6 +1454,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     return res.status(400).json({ error: { message: preparedImages.error, type: 'invalid_request_error' } });
                 }
                 imageFiles = preparedImages.files || [];
+                imageFileEntries = preparedImages.fileEntries || [];
                 attachmentTokenObj = preparedImages.tokenObj || null;
                 if (imageFiles.length) logInfo(`Prepared ${imageFiles.length} attachment(s) for Qwen`);
             }
@@ -1434,16 +1462,25 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             // When tools are present, keep conversation turns in `messageContent` and
             // move all system instructions, `# Tool Use` schemas/rules, and reminders
             // into `payload.system_message` via splitQwenToolPrompt().
+            const splitHistory = Boolean(SPLIT_HISTORY_USER_MESSAGE && isNewQwenChat && !effectiveParentId);
             let messageContent;
+            let historyMessage = null;
+            let historyFiles = [];
             let files = imageFiles;
             let toolAwareSystemMessage = null;
             if (hasTools) {
-                const split = splitQwenToolPrompt(messages, combinedTools, tool_choice);
+                const split = splitQwenToolPrompt(messages, combinedTools, tool_choice, { splitHistory });
                 if (!split.messageContent && files.length === 0) {
                     logError('No user messages in request');
                     return res.status(400).json({ error: 'No user messages in request' });
                 }
-                messageContent = split.messageContent;
+                const splitOutcome = splitHistory
+                    ? assembleSplitHistoryOutcome(messages, imageFileEntries, imageFiles, { includeClientFiles: false, twoTurn: split })
+                    : { used: false, historyMessage: null, historyFiles: [], files: imageFiles };
+                messageContent = splitOutcome.used ? splitOutcome.messageContent : split.messageContent;
+                historyMessage = splitOutcome.historyMessage;
+                historyFiles = splitOutcome.historyFiles;
+                files = splitOutcome.files;
                 toolAwareSystemMessage = split.systemMessage;
                 logInfo('Tool instructions placed in system_message via splitQwenToolPrompt (tool_call fence format)');
             } else {
@@ -1455,8 +1492,22 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     logError('No user messages in request');
                     return res.status(400).json({ error: 'No user messages in request' });
                 }
-                messageContent = preparedInput.messageContent;
-                files = [...(preparedInput.files || []), ...imageFiles];
+                const combinedFiles = [...(preparedInput.files || []), ...imageFiles];
+                if (splitHistory && preparedInput.folded) {
+                    const splitOutcome = assembleSplitHistoryOutcome(messages, imageFileEntries, combinedFiles, { includeClientFiles: true });
+                    if (splitOutcome.used) {
+                        messageContent = splitOutcome.messageContent;
+                        historyMessage = splitOutcome.historyMessage;
+                        historyFiles = splitOutcome.historyFiles;
+                        files = splitOutcome.files;
+                    } else {
+                        messageContent = preparedInput.messageContent;
+                        files = combinedFiles;
+                    }
+                } else {
+                    messageContent = preparedInput.messageContent;
+                    files = combinedFiles;
+                }
                 if (preparedInput.folded) {
                     logInfo('OpenAI/Hermes transcript folded into user message for context/tool-result preservation');
                 }
@@ -1467,11 +1518,16 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     messageContent = stringifyOpenAIContent(messageContent);
                 }
             }
+            if (historyMessage) {
+                logInfo(`[history-split] history_chars=${historyMessage.length} current_chars=${String(messageContent || '').length} history_files=${historyFiles.length} current_files=${files.length}`);
+            }
 
             // Fresh-chat retries (captcha / CHAT_IN_PROGRESS / stream timeout) start a
             // new Qwen chat with no memory, so resend a self-contained transcript.
             // Tool routes already folded conversation turns into messageContent via splitQwenToolPrompt.
-            const freshChatMessage = hasTools ? messageContent : buildStatelessTranscript(messages);
+            const freshChatMessage = hasTools ? messageContent : (historyMessage ? messageContent : buildStatelessTranscript(messages));
+            const freshHistoryMessage = historyMessage;
+            const freshHistoryFiles = historyFiles;
             const prepareFreshChat = originalMessages
                 ? () => buildFreshChatInput(originalMessages, { tools: combinedTools, toolChoice: tool_choice, signal })
                 : null;
@@ -1523,6 +1579,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             // logs); refuse early when MAX_PROMPT_CHARS is set and exceeded so the client gets
             // context_length_exceeded (and can compact) instead of an opaque failure after a long wait.
             const promptChars = (typeof messageContent === 'string' ? messageContent.length : 0)
+                + (typeof historyMessage === 'string' ? historyMessage.length : 0)
                 + (typeof toolAwareSystemMessage === 'string' ? toolAwareSystemMessage.length : 0);
             logInfo(`[prompt-size] chars=${promptChars}${MAX_PROMPT_CHARS ? ` limit=${MAX_PROMPT_CHARS}` : ''}`);
             if (MAX_PROMPT_CHARS > 0 && promptChars > MAX_PROMPT_CHARS) {
@@ -1531,7 +1588,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             }
 
             const usageContext = {
-                promptText: [toolAwareSystemMessage, messageContent]
+                promptText: [toolAwareSystemMessage, historyMessage, messageContent]
                     .filter(part => typeof part === 'string' && part.length > 0)
                     .join('\n\n'),
                 messages,
@@ -1613,6 +1670,10 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                             tokenObj: attachmentTokenObj,
                             onReasoning: reasoningCallback,
                             freshChatMessage,
+                            freshHistoryMessage,
+                            freshHistoryFiles,
+                            historyMessage,
+                            historyFiles,
                             prepareFreshChat,
                             // Tool routes need the whole answer for tool-call
                             // parsing: stream it through Node with an internal
@@ -1734,7 +1795,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 }
             } else {
                 const qwenChatId = resolveQwenChatId(effectiveChatId);
-                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, prepareFreshChat, signal, keepChat });
+                const result = await sendMessage(messageContent, mappedModel, qwenChatId, effectiveParentId, files, qwenTools, tool_choice, toolAwareSystemMessage, 't2t', null, true, 0, null, { ...reasoningOptions, tokenObj: attachmentTokenObj, declaredTools: combinedTools, freshChatMessage, freshHistoryMessage, freshHistoryFiles, historyMessage, historyFiles, prepareFreshChat, signal, keepChat });
 
                 // Cleanup chat by configured policy (default all).
                 cleanupEphemeralChat(result, { explicitChatId, effectiveChatId, isMeta, model: mappedModel, keepChat });

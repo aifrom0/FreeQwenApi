@@ -352,31 +352,35 @@ function describeAttachment({ source, kind, filename }, ordinal) {
 // into Qwen OSS attachments, then strips them from content - Qwen expects
 // attachments in messages[].files, not inside messages[].content.
 export async function prepareOpenAIImages(messages, { includeHistory = false, tokenObj = null, signal = null } = {}) {
-    if (!Array.isArray(messages)) return { files: [], error: null, tokenObj: null };
+    if (!Array.isArray(messages)) return { files: [], fileEntries: [], error: null, tokenObj: null };
 
     const { currentParts, touchedMessages, currentMessage } = collectImageParts(messages, { includeHistory });
-    if (!touchedMessages.size) return { files: [], error: null, tokenObj: null };
+    if (!touchedMessages.size) return { files: [], fileEntries: [], error: null, tokenObj: null };
 
     let resolvedTokenObj = tokenObj;
     if (!resolvedTokenObj && currentParts.length > 0) {
         const browserContext = await validateBrowserContext();
         resolvedTokenObj = await resolveAuthToken(browserContext);
         if (!resolvedTokenObj?.token) {
-            return { files: [], error: 'Failed to get auth token for attachment upload', tokenObj: null };
+            return { files: [], fileEntries: [], error: 'Failed to get auth token for attachment upload', tokenObj: null };
         }
     }
 
     const files = [];
+    const fileEntries = [];
     const currentTurnErrors = [];
     let currentTurnCount = 0;
-    const aborted = () => ({ files: [], error: null, aborted: true, tokenObj: resolvedTokenObj });
+    const aborted = () => ({ files: [], fileEntries: [], error: null, aborted: true, tokenObj: resolvedTokenObj });
     for (const item of currentParts) {
         if (signal?.aborted) return aborted();
         const { msg, part, kind, placeholderNode } = item;
+        const msgIndex = messages.indexOf(msg);
         const isCurrentTurn = msg === currentMessage;
         if (isCurrentTurn) currentTurnCount++;
         try {
-            files.push(await uploadAttachmentSource(item, resolvedTokenObj, signal));
+            const uploadedFile = await uploadAttachmentSource(item, resolvedTokenObj, signal);
+            files.push(uploadedFile);
+            fileEntries.push({ file: uploadedFile, msgIndex });
             const index = msg.content.indexOf(part);
             if (index !== -1) msg.content.splice(index, 1);
         } catch (error) {
@@ -408,7 +412,7 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
     const answered = messages.slice(messages.indexOf(currentMessage) + 1).some(m => m?.role === 'assistant');
     if (currentTurnErrors.length && !answered) {
         const error = `Attachment upload failed (${currentTurnErrors.length} of ${currentTurnCount}): ${currentTurnErrors.join('; ')}`;
-        return { files: [], error, tokenObj: resolvedTokenObj };
+        return { files: [], fileEntries: [], error, tokenObj: resolvedTokenObj };
     }
     // A text-less attachment message still needs a prompt for Qwen to answer.
     for (const msg of touchedMessages) {
@@ -418,7 +422,36 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
                 : '[attachment]';
         }
     }
-    return { files, error: null, tokenObj: resolvedTokenObj };
+    return { files, fileEntries, error: null, tokenObj: resolvedTokenObj };
+}
+
+// Partition uploaded attachments (and optional client-supplied `m.files`) between
+// `messages[0]` (history) and `messages[1]` (current turn) around `splitIndex`.
+export function partitionFilesBySplitIndex(fileEntries = [], messages = [], splitIndex = -1, { includeClientFiles = false } = {}) {
+    const entries = Array.isArray(fileEntries) ? [...fileEntries] : [];
+    if (includeClientFiles && Array.isArray(messages)) {
+        const seenClient = new Set();
+        for (let i = 0; i < messages.length; i++) {
+            const msg = messages[i];
+            if (!msg || msg.role !== 'user' || !Array.isArray(msg.files)) continue;
+            for (const f of msg.files) {
+                const key = f?.id || f?.url || f;
+                if (seenClient.has(key)) continue;
+                seenClient.add(key);
+                entries.push({ file: f, msgIndex: i });
+            }
+        }
+    }
+    if (!Number.isInteger(splitIndex) || splitIndex <= 0) {
+        return { historyFiles: [], currentFiles: entries.map(e => e.file) };
+    }
+    const historyFiles = [];
+    const currentFiles = [];
+    for (const entry of entries) {
+        if (entry.msgIndex >= 0 && entry.msgIndex < splitIndex) historyFiles.push(entry.file);
+        else currentFiles.push(entry.file);
+    }
+    return { historyFiles, currentFiles };
 }
 
 async function validateBrowserContext() {

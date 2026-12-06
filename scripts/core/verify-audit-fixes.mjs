@@ -990,7 +990,48 @@ check('every verify-*.mjs importing logger-backed modules imports isolate-test-l
     }
 });
 
-const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation
+await checkAsync('resolveFreshChatInput forwards historyMessage and historyFiles across both prepareFreshChat and passthrough retries', async () => {
+    const rebuilt = await resolveFreshChatInput(
+        {
+            prepareFreshChat: async () => ({
+                message: 'current-turn',
+                historyMessage: 'prior-turns',
+                historyFiles: [{ id: 'hf1' }],
+                systemMessage: 'sys',
+                files: [{ id: 'cf1' }]
+            })
+        },
+        'orig',
+        []
+    );
+    assert.equal(rebuilt.message, 'current-turn');
+    assert.equal(rebuilt.historyMessage, 'prior-turns');
+    assert.deepEqual(rebuilt.historyFiles, [{ id: 'hf1' }]);
+    assert.deepEqual(rebuilt.files, [{ id: 'cf1' }]);
+
+    const second = await resolveFreshChatInput(rebuilt.options, rebuilt.message, rebuilt.files);
+    assert.equal(second.historyMessage, 'prior-turns');
+    assert.deepEqual(second.historyFiles, [{ id: 'hf1' }]);
+
+    const passthrough = await resolveFreshChatInput(
+        { historyMessage: 'hist-direct', historyFiles: [{ id: 'hf2' }] },
+        'cur-direct',
+        [{ id: 'cf2' }]
+    );
+    assert.equal(passthrough.historyMessage, 'hist-direct');
+    assert.deepEqual(passthrough.historyFiles, [{ id: 'hf2' }]);
+});
+
+check('chat.js & routes.js wire 2-message split safely for new/stateless chats only', () => {
+    const chatSrc = fs.readFileSync(new URL('../../src/api/chat.js', import.meta.url), 'utf8');
+    const routesSrc = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
+    assert.ok(chatSrc.includes('function buildUserMessageNode('));
+    assert.ok(chatSrc.includes('historyTurn && typeof historyTurn.message === \'string\' && historyTurn.message && !parentId'));
+    assert.ok(chatSrc.includes('buildPayloadV2(retryMessage, model, chatId, parentId, effectiveFiles, retrySystem, tools, toolChoice, chatType, size, reasoningMode, hasDeclaredTools, historyTurn)'));
+    assert.ok(routesSrc.includes('Boolean(SPLIT_HISTORY_USER_MESSAGE && isNewQwenChat && !effectiveParentId)'));
+});
+
+const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4 + 2; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation, split-history-wiring
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

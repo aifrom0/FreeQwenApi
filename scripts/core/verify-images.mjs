@@ -1,7 +1,7 @@
 // Offline fixtures for Qwen image attachment selection. No network/browser.
 import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
-import { collectImageParts, attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
+import { collectImageParts, attachmentSourceToBuffer, prepareOpenAIImages, partitionFilesBySplitIndex } from '../../src/api/fileUpload.js';
 
 let checks = 0;
 function check(name, fn) {
@@ -235,6 +235,29 @@ check('a bare message array (the /api/chat "message" field) is read as one user 
     const { currentParts, currentMessage } = collectImageParts(turns);
     assert.equal(currentParts.length, 1);
     assert.equal(currentMessage, turns[0]);
+});
+
+check('partitionFilesBySplitIndex puts earlier msg files in historyFiles and tail files in currentFiles', () => {
+    const f1 = { id: 'f1' };
+    const f2 = { id: 'f2' };
+    const fClientHist = { id: 'fc0' };
+    const fClientCur = { id: 'fc2' };
+    const msgs = [
+        { role: 'user', content: 'old', files: [fClientHist] },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: 'new', files: [fClientCur] }
+    ];
+    const entries = [
+        { file: f1, msgIndex: 0 },
+        { file: f2, msgIndex: 2 }
+    ];
+    const split = partitionFilesBySplitIndex(entries, msgs, 2, { includeClientFiles: true });
+    assert.deepEqual(split.historyFiles, [f1, fClientHist]);
+    assert.deepEqual(split.currentFiles, [f2, fClientCur]);
+
+    const unsplit = partitionFilesBySplitIndex(entries, msgs, -1);
+    assert.deepEqual(unsplit.historyFiles, []);
+    assert.deepEqual(unsplit.currentFiles, [f1, f2]);
 });
 
 console.log(`checks: ${checks}`);

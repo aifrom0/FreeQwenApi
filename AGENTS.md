@@ -138,6 +138,7 @@ Tất cả cấu hình được định nghĩa tại `src/config.js`, nạp từ
   - `MAX_PROMPT_CHARS`: 0 (tắt) — giới hạn ký tự của prompt gửi Qwen (history + tool schema + system). Vượt thì trả ngay 400 `context_length_exceeded`; mỗi request luôn log `[prompt-size] chars=N` để biết ngưỡng thật của Qwen.
   - `TOOL_SOFT_NUDGE`: `bare` (mặc định) / `all` / `off` — soft nudge = thêm 1 lượt sinh. `bare`: chỉ khi có JSON tool-call sau prose; `all` = hành vi cũ (cả fence giữa câu).
   - `FALLBACK_UNKNOWN_MODEL`: 0 — bật thì model lạ ở `/chat/completions` bị đổi sang `DEFAULT_MODEL` (log cảnh báo) thay vì 400.
+  - `SPLIT_HISTORY_USER_MESSAGE`: `0` (tắt mặc định) — bật (`1`) thì request stateless/chat mới nhiều lượt (`isNewQwenChat && !effectiveParentId`) tách thành `messages: [user_history, user_current]` (lượt `tool` dùng template `[Tool results]` + `[Current task]` như `qwen-web2api`; `files[]` phân bổ theo lượt).
 - **Dọn dẹp hội thoại Qwen (`AUTO_DELETE_CHATS`)**:
   - `AUTO_DELETE_CHATS` (`all` / `true` / `1`): Xoá các chat do proxy tạo ra trên Qwen sau khi trả lời xong.
   - `failed`: Chỉ xoá chat khi gặp lỗi.
