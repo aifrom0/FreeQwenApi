@@ -67,7 +67,7 @@ curl -X POST http://127.0.0.1:3264/api/chat/completions \
 | `index.js` | Express server entrypoint; nạp `src/env.js`, mount `/api`, graceful shutdown | Khởi động server, cấu hình CORS, middleware parse JSON, port bind |
 | `src/api/routes.js` | Toàn bộ router HTTP: `/chat/completions`, `/v1/chat/completions`, `/models`, images, videos, tasks | Xử lý request, resolve chat_id/parent_id, map model, stream SSE, route API |
 | `src/api/chat.js` | Giao tiếp core với Qwen: build payload, header Baxia, `sendMessage()`, `executeApiRequest()`, page pool, delete chat | Lỗi kết nối Qwen, request header WAF, gọi browser evaluate, vòng đời chat |
-| `src/api/toolCalls.js` | Pure module: `messagesToQwenPrompt()` (chèn `# Tool Use`), `parseToolCalls()` (fence/XML + JSON trần/prose/nhiều call), lenient JSON parser | Sửa cách gọi tool, định dạng tool_call fences, recovery lỗi JSON arguments |
+| `src/api/toolCalls.js` | Pure module: `splitQwenToolPrompt()` (đẩy `system` + `# Tool Use` + `[Reminder:]` vào `system_message`), `buildToolNudgeRetry()`, `parseToolCalls()`, lenient JSON parser | Sửa cách gọi tool, định dạng tool_call fences, recovery lỗi JSON arguments |
 | `src/api/authRecovery.js` | Pure module: nhận diện 401, chọn token xoay hợp lệ, chọn tab proxy-owned để reload, singleflight + hằng số timeout recovery | Sửa luồng retry 401, chờ/xoay token, chống reload chồng |
 | `src/api/resilience.js` | Pure module: phân loại lỗi mạng có thể retry, nhận diện tín hiệu captcha (WAF `_____tmd_____`, slider `nc_1_nocaptcha`, title `Verification`), text thông báo | Sửa retry network error, phát hiện/handle captcha |
 | `src/utils/notify.js` | Fire-and-forget desktop alert (Windows MessageBox, macOS `osascript`, Linux `notify-send`); `notificationCommand()` pure để test | Sửa cách notify user khi cần giải captcha |
@@ -90,7 +90,7 @@ curl -X POST http://127.0.0.1:3264/api/chat/completions \
 
 ### Luồng xử lý chat completion
 `POST /api/chat/completions` (hoặc `/v1/chat/completions`):
-1. **Tool Check & Prompt Folding**: Nếu request có `tools`/`functions`, gọi `messagesToQwenPrompt()` gộp toàn bộ lịch sử hội thoại + schema tool thành 1 prompt duy nhất có định dạng `# Tool Use` và hướng dẫn output block ` ```tool_call `. (Qwen Web API không hỗ trợ OpenAI tool schema trực tiếp).
+1. **Tool Check & Prompt Splitting**: Nếu request có `tools`/`functions`, gọi `splitQwenToolPrompt()` tách phần `system`/`developer`, khối `# Tool Use` và `[Reminder: ...]` vào `payload.system_message`, còn `messages[0].content` chỉ giữ phần hội thoại (user/assistant/tool results). (Qwen Web API không hỗ trợ OpenAI tool schema trực tiếp).
 2. **Model Resolution**: `resolveRequestedModel()` ánh xạ tên model được yêu cầu về canonical model của Qwen.
 3. **Reasoning Mode**: `reasoningOptionsFromEffort()` chuyển đổi `reasoning_effort` (`low/none/minimal` → `Fast`, `medium` → `Auto`, `high/xhigh/max` → `Thinking`), ghi đè `feature_config`.
 4. **Chat & Parent ID Resolution**: Tìm `chat_id` / `conversation_id` từ body/header hoặc tính `chat_<hash>` theo nội dung tin nhắn đầu tiên.
@@ -182,7 +182,8 @@ Tất cả cấu hình được định nghĩa tại `src/config.js`, nạp từ
 
 ### 6. Tool Calling Protocol
 - Porting từ giải pháp của `qwen-web2api/tools.py`:
-  - Khi client gửi `tools`, hàm `messagesToQwenPrompt()` ép phẳng mảng `messages` thành 1 prompt hoàn chỉnh kèm định nghĩa công cụ trong block `# Tool Use`.
+  - Khi client gửi `tools`, hàm `splitQwenToolPrompt()` giữ phần hội thoại ở `messages[0].content` (single-turn user không bị thêm tiền tố `USER:`, multi-turn có `USER:`/`[Assistant]:`/`[Tool result ...]`), còn toàn bộ `system`/`developer`, định nghĩa công cụ `# Tool Use` và `[Reminder: ...]` được đưa vào `payload.system_message`. (`messagesToQwenPrompt()` được giữ làm wrapper tương thích).
+  - Khi cần nudge retry, `buildToolNudgeRetry()` giữ nguyên `messageContent` và đưa toàn bộ nội dung nhắc (soft/hard/hallucinated) vào `payload.system_message`.
   - Model phản hồi công cụ dưới dạng fence:
     ````text
     ```tool_call
@@ -279,6 +280,7 @@ Tất cả cấu hình được định nghĩa tại `src/config.js`, nạp từ
 58. **`tool_choice` bắt buộc không được thoả bằng prose**: `"required"` hoặc tên hàm cụ thể (`toolChoiceRequiresCall()`, `toolCalls.js`, cùng dạng với `shouldRetryToolCall()`). Sau nudge cứng mà vẫn không có tool call hợp lệ thì route trả lỗi — SSE `error` / 502 `server_error` với `describeMissingToolCall()` — kể cả khi `dropped` rỗng (model chỉ viết text). Trước đây nhánh lỗi chỉ chạy khi có call bị drop nên agent nhận `finish_reason:"stop"` kèm text và dừng mà chưa làm việc. Cả stream lẫn non-stream; `tool_choice:"auto"` không đổi. Lưu ý: client có thể tự retry 5xx.
 59. **Không retry sang chat mới khi client đã nhận nội dung thật**: retry stream một câu trả lời MỚI ngay sau phần cũ (text bị nối/lặp). `retryWouldDuplicateOutput(response)` (`response.hasStreamedChunks === true`) chặn trong nhánh WAF của `handleApiError()` (log `[waf-rejection] arrived after content was already streamed`) và là guard chung trong `retryOnFreshChat()` cho mọi nhánh khác; lỗi trả về, phần text đã gửi giữ nguyên. Route tool (`collectOnly`) reset `hasStreamedChunks=false` vì client chưa thấy gì nên vẫn retry được. Reasoning đã stream không tính (đã có `applyRetryReasoningSuppression`).
 60. **Stop phải huỷ cả fetch chạy trong tab**: đường browser (fallback WAF, non-stream) chạy `page.evaluate(fetch)` nên không nhận `AbortSignal` của Node. `executeApiRequest()` truyền `abortId`; trong trang tạo `AbortController` đăng ký ở `window.__proxyAborts[abortId]` (đồng bộ, trước `await` đầu tiên), `fetch(..., { signal })`, `finally` xoá khoá. `forwardAbortToBrowserFetch(page, abortId, signal)` (`resilience.js`) gọi `controller.abort()` trong trang khi client ngắt, gỡ listener khi evaluate kết thúc (kể cả sau captcha); `Promise.race` có nhánh `aborted` trả `{ aborted: true }` ngay (chờ evaluate tối đa 5s trước khi trả tab về pool). Signal đã aborted từ trước thì không gửi gì. Test: `verify-ux-findings.mjs`.
+61. **Tách tool prompt sang `payload.system_message` và chặn `[Tool result for ...]` bịa**: `hasHallucinatedToolResult()` (trong `toolCalls.js`) phát hiện dòng `[Tool result for ...]:` ngoài code fence (loại trừ placeholder `...`/`<name>` và block thụt 4 space); khi dính thì `parseToolCalls()` / `finalizeToolCallsInResponse()` xoá hết call (kể cả native) và `shouldRetryToolCall()` luôn hard-retry dù `merged` hay drop mềm khác có mặt. Khi `resolveFreshChatInput()` dựng lại input ở `chat.js`, phải forward cả `systemMessage` (và lưu `freshSystemMessage`) để retry sang chat mới không rơi về `systemMessage` cũ. Test regression: `verify-tools.mjs`.
 
 ## Quy ước code & test
 
@@ -299,7 +301,7 @@ Tất cả cấu hình được định nghĩa tại `src/config.js`, nạp từ
 | Thêm/sửa route hoặc endpoint API | Bảng "Đọc file nào khi nào", Luồng xử lý chat |
 | Thêm/đổi biến môi trường hoặc config mặc định | Mục "Config chính", `src/config.js` |
 | Thay đổi cơ chế parse tool_calls hoặc reasoning | Mục "Tool Calling Protocol", "Reasoning & Thinking Stream", `verify-tools.mjs` |
-| Thay đổi cách render prompt (USER: prefix, rule chống text-only planning) | Mục "Tool Calling Protocol", `src/api/toolCalls.js` (`messagesToQwenPrompt`, `_toolUseBlock`), `verify-tools.mjs` |
+| Thay đổi cách render prompt (USER: prefix, rule chống text-only planning) | Mục "Tool Calling Protocol", `src/api/toolCalls.js` (`splitQwenToolPrompt`, `buildToolNudgeRetry`, `_toolUseBlock`), `verify-tools.mjs` |
 | Phát hiện lỗi/gotcha mới từ Qwen | Mục "Điểm dễ vỡ (Learned the hard way)" |
 | Đổi logic observer hoặc session sync | Mục "CDP Observer & Session Sync", `sessionHook.js` |
 | Đổi retry network error hoặc xử lý captcha | Mục "Network retry & Captcha notification", gotcha #41, `resilience.js`, `notify.js`, `verify-resilience.mjs` |

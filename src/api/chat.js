@@ -1835,9 +1835,14 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
 // A fresh chat has no Qwen-side memory. The route supplies a self-contained
 // transcript and, when the old chat already held earlier files, a rebuilder that
 // re-attaches them. Legacy callers fall back to the single message.
-async function resolveFreshChatInput(options, message, files) {
+export async function resolveFreshChatInput(options, message, files) {
     if (typeof options.prepareFreshChat !== 'function') {
-        return { message: options.freshChatMessage || message, files, options };
+        return {
+            message: options.freshChatMessage || message,
+            ...(options.freshSystemMessage !== undefined ? { systemMessage: options.freshSystemMessage } : {}),
+            files,
+            options
+        };
     }
     let rebuilt;
     try {
@@ -1848,12 +1853,14 @@ async function resolveFreshChatInput(options, message, files) {
     if (rebuilt.error) return { error: rebuilt.error };
     return {
         message: rebuilt.message,
+        ...(rebuilt.systemMessage !== undefined ? { systemMessage: rebuilt.systemMessage } : {}),
         files: rebuilt.files,
         // Later retries reuse this input instead of uploading everything again.
         options: {
             ...options,
             prepareFreshChat: null,
             freshChatMessage: rebuilt.message,
+            ...(rebuilt.systemMessage !== undefined ? { freshSystemMessage: rebuilt.systemMessage } : {}),
             tokenObj: rebuilt.tokenObj || options.tokenObj
         }
     };
@@ -2019,7 +2026,7 @@ function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolPar
     // Declared is not enough: a forced tool_choice permits exactly one tool.
     // Also suppress native calls if the model fabricated `[Tool result for ...]` in text.
     const choice = hallucinated
-        ? { calls: [], dropped: [] }
+        ? { calls: [], dropped: nativeCalls.length > 0 ? ['native tool calls suppressed due to hallucinated tool result'] : [] }
         : enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
     const merged = choice.calls;
     const dropped = [...nativeDropped, ...parsed.dropped, ...choice.dropped];

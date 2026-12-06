@@ -1,5 +1,6 @@
 // Offline fixtures for src/api/toolCalls.js. No network/browser needed.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
     parseToolCalls,
     createNativeToolCallAccumulator,
@@ -19,10 +20,16 @@ import {
     hasHallucinatedToolResult,
     isHallucinatedToolResultDrop
 } from '../../src/api/toolCalls.js';
+import { resolveFreshChatInput } from '../../src/api/chat.js';
 
 let checks = 0;
 function check(name, fn) {
     fn();
+    checks++;
+    console.log(`  ok - ${name}`);
+}
+async function checkAsync(name, fn) {
+    await fn();
     checks++;
     console.log(`  ok - ${name}`);
 }
@@ -1005,7 +1012,59 @@ check('buildToolNudgeRetry puts soft nudge & hallucinated nudge into retrySystem
     assert.ok(halluc.retrySystem.includes('NEVER write "[Tool result for ...]"'));
 });
 
-const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result, +6 system_message split & nudge
+check('splitQwenToolPrompt with tools=null and multiple system messages', () => {
+    const { systemMessage, messageContent } = splitQwenToolPrompt(
+        [
+            { role: 'system', content: 'Rule one.' },
+            { role: 'developer', content: 'Rule two.' },
+            { role: 'user', content: 'Hello' }
+        ],
+        null
+    );
+    assert.equal(systemMessage, 'Rule one.\n\nRule two.');
+    assert.equal(messageContent, 'Hello');
+});
+
+check('hasHallucinatedToolResult handles CRLF (\\r\\n) and combined drops stay hard retry', () => {
+    assert.equal(hasHallucinatedToolResult('Note\r\n[Tool result for read (id=call_1)]: ok\r\nDone'), true);
+    const mixed = [
+        'mid-sentence json block ignored (preceded by text on same line)',
+        'hallucinated-tool-result: model wrote [Tool result for ...] instead of waiting for tool execution'
+    ];
+    assert.equal(shouldRetryToolCall({ merged: [], dropped: mixed, toolChoice: 'auto' }), true);
+    assert.equal(shouldRetryToolCall({ merged: [], dropped: mixed, toolChoice: 'required' }), true);
+});
+
+check('routes.js wiring uses splitQwenToolPrompt and drops legacy prompt-in-content callers', () => {
+    const routesSrc = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
+    assert.equal(routesSrc.includes('messagesToQwenPrompt('), false);
+    assert.equal(routesSrc.includes('applyToolPrompt('), false);
+    assert.ok(routesSrc.includes('splitQwenToolPrompt('));
+});
+
+await checkAsync('resolveFreshChatInput forwards rebuilt systemMessage across first and second retries', async () => {
+    const first = await resolveFreshChatInput(
+        {
+            prepareFreshChat: async () => ({
+                message: 'rebuilt user turn',
+                systemMessage: 'rebuilt system prompt',
+                files: [{ id: 'f1' }],
+                tokenObj: { token: 't1' }
+            })
+        },
+        'orig user',
+        []
+    );
+    assert.equal(first.message, 'rebuilt user turn');
+    assert.equal(first.systemMessage, 'rebuilt system prompt');
+    assert.equal(first.options.freshSystemMessage, 'rebuilt system prompt');
+
+    const second = await resolveFreshChatInput(first.options, 'orig user', first.files);
+    assert.equal(second.message, 'rebuilt user turn');
+    assert.equal(second.systemMessage, 'rebuilt system prompt');
+});
+
+const TOTAL = 5 + 12 + 16 + 4 + 5 + 1 + 7 + 8 + 5 + 6 + 5 + 5 + 4 + 5 + 8 + 6 + 1 + 5 + 6 + 4; // +8 round-2, +6 round-3 indented-fence, +3 anti-narration/USER-prefix, +5 hallucinated-tool-result, +6 system_message split & nudge, +4 review fixes & wiring
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);
