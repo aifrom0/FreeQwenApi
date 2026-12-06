@@ -1,5 +1,6 @@
 // Offline checks for transient network retry + captcha notification plumbing.
 // No browser, network or notification process is started.
+import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
 import {
     CAPTCHA_NOTICE,

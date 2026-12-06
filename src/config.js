@@ -29,6 +29,11 @@ export const STREAMING_CHUNK_DELAY = Number(process.env.STREAMING_CHUNK_DELAY) |
 // This is an IDLE timeout (re-armed by every received chunk), so long answers
 // are never cut off while data is still flowing.
 export const NODE_STREAM_TIMEOUT_MS = Number(process.env.NODE_STREAM_TIMEOUT_MS) || 180_000;
+// Idle-silence grace period after an answer status:"finished" / finish_reason chunk
+// while waiting for EOF/[DONE] or a follow-up phase (e.g. code_interpreter). Reset on
+// every received `data:` frame (ignoring keep-alive `: ping` comments) so long multi-phase
+// gaps stay alive without hanging indefinitely on idle connections.
+export const SSE_COMPLETION_GRACE_MS = Number(process.env.SSE_COMPLETION_GRACE_MS) || 10_000;
 
 // --- Limits ----------------------------------------------------------------
 export const PAGE_POOL_SIZE = Number(process.env.PAGE_POOL_SIZE) || 3;

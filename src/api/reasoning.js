@@ -163,3 +163,51 @@ export function reasoningFromCompletion(data) {
     }
     return reasoning;
 }
+
+// Multi-phase SSE completion & separator state shared by Node streaming and
+// mirrored in chat.js's browser page.evaluate() (gotcha #62).
+export function createSsePhaseState() {
+    return {
+        finished: false,
+        sawCompletion: false,
+        needPhaseSeparator: false,
+        hasContent: false,
+        endsWithNewline: false
+    };
+}
+
+export function applySseChoicePhase(state, choice, { content = '', reasoning = '', hasNativeDelta = false } = {}) {
+    const delta = choice?.delta || choice?.message;
+    let emittedContent = content || '';
+    if (emittedContent) {
+        state.sawCompletion = false;
+        if (state.needPhaseSeparator) {
+            if (state.hasContent && !state.endsWithNewline && !emittedContent.startsWith('\n')) {
+                emittedContent = '\n\n' + emittedContent;
+            }
+            state.needPhaseSeparator = false;
+        }
+        state.hasContent = true;
+        state.endsWithNewline = emittedContent.endsWith('\n');
+    }
+    if (reasoning) {
+        state.sawCompletion = false;
+        if (state.hasContent) state.needPhaseSeparator = true;
+    }
+    if (hasNativeDelta) {
+        state.sawCompletion = false;
+        if (state.hasContent) state.needPhaseSeparator = true;
+    }
+    const isAnswerPhase = !delta?.phase || delta.phase === 'answer';
+    if (delta && delta.status === 'finished' && isAnswerPhase) {
+        state.sawCompletion = true;
+        if (state.hasContent) state.needPhaseSeparator = true;
+    } else if (delta && ((delta.status && delta.status !== 'finished') || (delta.phase && !isAnswerPhase))) {
+        state.sawCompletion = false;
+    }
+    if (choice?.finish_reason) {
+        state.sawCompletion = true;
+        if (state.hasContent) state.needPhaseSeparator = true;
+    }
+    return emittedContent;
+}

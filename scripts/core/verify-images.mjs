@@ -1,4 +1,5 @@
 // Offline fixtures for Qwen image attachment selection. No network/browser.
+import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
 import { collectImageParts, attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
 

@@ -9,7 +9,8 @@ import { fileURLToPath } from 'url';
 import { logInfo, logError, logWarn, logDebug, logRaw } from '../logger/index.js';
 import {
     applyFeatureConfigMode, modeForReasoningEffort, createThinkingAccumulator,
-    consumeThinkingDelta, reasoningFromCompletion
+    consumeThinkingDelta, reasoningFromCompletion,
+    createSsePhaseState, applySseChoicePhase
 } from './reasoning.js';
 import {
     createNativeToolCallAccumulator, collectNativeCall, flushNativeToolCalls,
@@ -36,7 +37,8 @@ import { resolveRequestedModel } from './modelMapping.js';
 import crypto from 'crypto';
 import {
     CHAT_API_URL, CREATE_CHAT_URL, CHAT_PAGE_URL, TASK_STATUS_URL,
-    PAGE_TIMEOUT, RETRY_DELAY, PAGE_POOL_SIZE, USER_AGENT, NODE_STREAM_TIMEOUT_MS,
+    PAGE_TIMEOUT, RETRY_DELAY, PAGE_POOL_SIZE, USER_AGENT,
+    NODE_STREAM_TIMEOUT_MS, SSE_COMPLETION_GRACE_MS,
     DEFAULT_MODEL, MAX_RETRY_COUNT,
     TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL,
     CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_NOTIFY_COOLDOWN_MS,
@@ -980,16 +982,39 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
     // answer chunk or reasoning chunk was already delivered, even when fetch/parse throws early.
     let hasStreamedChunks = false;
     let fullReasoning = '';
-    // Idle timeout + client-disconnect cancellation share one controller.
+    const completionGraceMs = Number.isFinite(options.completionGraceMs) && options.completionGraceMs > 0
+        ? options.completionGraceMs
+        : SSE_COMPLETION_GRACE_MS;
+    // Idle timeout + post-completion grace + client-disconnect share one controller.
     const controller = new AbortController();
     let idleTimer = null;
+    let graceTimer = null;
     let idleTimedOut = false;
+    let graceTimedOut = false;
     const armIdleTimer = () => {
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
             idleTimedOut = true;
             controller.abort();
         }, NODE_STREAM_TIMEOUT_MS);
+    };
+    const syncGraceTimer = (sawCompletion) => {
+        if (sawCompletion) {
+            // Grace becomes the sole deadline once completion is seen so a large
+            // SSE_COMPLETION_GRACE_MS cannot be pre-empted by idleTimer.
+            clearTimeout(idleTimer);
+            idleTimer = null;
+            if (!graceTimer) {
+                graceTimer = setTimeout(() => {
+                    graceTimedOut = true;
+                    logWarn(`[sse-grace] Node stream idle for ${completionGraceMs}ms after completion signal; closing`);
+                    controller.abort();
+                }, completionGraceMs);
+            }
+        } else if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+        }
     };
     const onClientAbort = () => controller.abort();
     options.signal?.addEventListener('abort', onClientAbort, { once: true });
@@ -1072,11 +1097,11 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
         const thinkingState = createThinkingAccumulator();
         const allowedToolNames = options.allowedToolNames instanceof Set ? options.allowedToolNames : null;
         const nativeAcc = allowedToolNames ? createNativeToolCallAccumulator() : null;
+        const phaseState = createSsePhaseState();
         let buffer = '';
         let fullContent = '';
         let responseId = null;
         let usage = null;
-        let finished = false;
         let streamError = null;
 
         const processSseLine = (rawLine) => {
@@ -1086,7 +1111,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
             const jsonStr = line.substring(5).trim();
             if (!jsonStr) return;
             if (jsonStr === '[DONE]') {
-                finished = true;
+                phaseState.finished = true;
                 return;
             }
 
@@ -1102,7 +1127,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                     const errBody = JSON.stringify(chunk);
                     logWarn(`[upstream-error] stream status=${chunkError.status}${chunkError.quotaLimited ? ' quota-limit' : ''} code=${chunk.code || 'n/a'} model=${payload?.model || 'n/a'} chat_id=${payload?.chat_id || 'n/a'} body=${errBody.slice(0, 500)}`);
                     streamError = { ...chunkError, errorBody: errBody };
-                    finished = true;
+                    phaseState.finished = true;
                     return;
                 }
 
@@ -1110,21 +1135,28 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                 if (chunk.response_id) responseId = chunk.response_id;
 
                 if (chunk.choices && chunk.choices[0]) {
-                    const delta = chunk.choices[0].delta || chunk.choices[0].message;
-                    if (nativeAcc && delta?.function_call) {
-                        collectNativeCall(nativeAcc, delta.function_call, allowedToolNames);
+                    const choice = chunk.choices[0];
+                    const delta = choice.delta || choice.message;
+                    let hasNativeDelta = false;
+                    if (delta?.function_call) {
+                        hasNativeDelta = true;
+                        if (nativeAcc) collectNativeCall(nativeAcc, delta.function_call, allowedToolNames);
                     }
-                    if (nativeAcc && Array.isArray(delta?.tool_calls)) {
-                        for (const tc of delta.tool_calls) {
-                            const fn = tc?.function || tc;
-                            collectNativeCall(nativeAcc, { id: tc?.id ?? tc?.index, name: fn?.name, arguments: fn?.arguments }, allowedToolNames);
+                    if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+                        hasNativeDelta = true;
+                        if (nativeAcc) {
+                            for (const tc of delta.tool_calls) {
+                                const fn = tc?.function || tc;
+                                collectNativeCall(nativeAcc, { id: tc?.id ?? tc?.index, name: fn?.name, arguments: fn?.arguments }, allowedToolNames);
+                            }
                         }
                     }
                     const { reasoning, content } = consumeThinkingDelta(thinkingState, delta);
-                    if (content) {
-                        fullContent += content;
+                    const emittedContent = applySseChoicePhase(phaseState, choice, { content, reasoning, hasNativeDelta });
+                    if (emittedContent) {
+                        fullContent += emittedContent;
                         if (typeof onChunk === 'function') {
-                            onChunk(content);
+                            onChunk(emittedContent);
                             hasStreamedChunks = true;
                         }
                     }
@@ -1132,10 +1164,6 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                         fullReasoning += reasoning;
                         if (typeof onReasoning === 'function') onReasoning(reasoning);
                     }
-                    // Qwen ends thinking_summary with status:"finished" before
-                    // it sends answer chunks; only a finished answer ends the stream.
-                    if (delta && delta.status === 'finished' && (!delta.phase || delta.phase === 'answer')) finished = true;
-                    if (chunk.choices[0].finish_reason) finished = true;
                 }
 
                 if (chunk.usage) usage = chunk.usage;
@@ -1144,32 +1172,57 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
             }
         };
 
-        while (!finished) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            armIdleTimer();
+        try {
+            while (!phaseState.finished) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                // Keep-alive `: ping` comments after completion must not re-arm 180s.
+                if (!phaseState.sawCompletion) armIdleTimer();
 
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
 
-            for (const rawLine of lines) {
-                processSseLine(rawLine);
-                if (finished) break;
+                for (const rawLine of lines) {
+                    processSseLine(rawLine);
+                    if (phaseState.finished) break;
+                }
+                if (!phaseState.finished) {
+                    const sawDataFrame = lines.some(l => l.trim().startsWith('data:'));
+                    if (phaseState.sawCompletion) {
+                        // Reset on any `data:` frame so active multi-phase/metadata streams
+                        // aren't cut by a fixed deadline, while `: ping` still expires grace.
+                        if (sawDataFrame) {
+                            clearTimeout(graceTimer);
+                            graceTimer = null;
+                        }
+                        syncGraceTimer(true);
+                    } else {
+                        syncGraceTimer(false);
+                        armIdleTimer();
+                    }
+                }
             }
+        } catch (readErr) {
+            if (!(graceTimedOut && phaseState.sawCompletion) || options.signal?.aborted) {
+                throw readErr;
+            }
+        } finally {
+            clearTimeout(graceTimer);
+            graceTimer = null;
         }
-        if (!finished && buffer.trim()) {
+        if (!phaseState.finished && buffer.trim()) {
             processSseLine(buffer);
         }
 
-        // We may stop at status:"finished" before EOF; release the connection.
+        // We may stop at [DONE] or grace timeout before EOF; release the connection.
         reader.cancel().catch(() => {});
 
         if (streamError) {
             return { success: false, ...streamError, hasStreamedChunks, hasStreamedReasoning: fullReasoning.length > 0 };
         }
 
-        if (!finished) {
+        if (!phaseState.finished && !phaseState.sawCompletion) {
             return {
                 success: false,
                 error: 'Stream closed before completion',
@@ -1205,6 +1258,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
             isTask: false,
             hasStreamedChunks,
             hasStreamedReasoning: fullReasoning.length > 0,
+            graceTimedOut,
             data: resultData
         };
     } catch (error) {
@@ -1219,6 +1273,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
         return { success: false, error: message, nodeTimeout, hasStreamedChunks, hasStreamedReasoning: fullReasoning.length > 0 };
     } finally {
         clearTimeout(idleTimer);
+        clearTimeout(graceTimer);
         options.signal?.removeEventListener('abort', onClientAbort);
     }
 }
@@ -1405,7 +1460,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
 
     // Lets a client Stop reach the fetch running inside the tab (forwardAbortToBrowserFetch).
     const abortId = options.signal ? `pf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` : null;
-    const requestBody = { apiUrl, payload, token, headers: baxiaHeaders || null, allowedToolNames, abortId };
+    const requestBody = { apiUrl, payload, token, headers: baxiaHeaders || null, allowedToolNames, abortId, completionGraceMs: SSE_COMPLETION_GRACE_MS };
 
     logDebug(`Using token: ${token ? 'Session token' : 'No token'}`);
     logDebug(`API URL: ${apiUrl}`);
@@ -1613,6 +1668,53 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
             };
             // --- END upstream-classifiers mirror ---
 
+            // --- BEGIN sse-phase-state mirror ---
+            // Mirror of src/api/reasoning.js (createSsePhaseState / applySseChoicePhase).
+            // Never reference Node-scope symbols here (gotcha #36 / #62).
+            const createPhaseState = () => ({
+                finished: false,
+                sawCompletion: false,
+                needPhaseSeparator: false,
+                hasContent: false,
+                endsWithNewline: false
+            });
+            const applyChoicePhase = (state, choice, opts = {}) => {
+                const delta = choice?.delta || choice?.message;
+                let emittedContent = opts.content || '';
+                if (emittedContent) {
+                    state.sawCompletion = false;
+                    if (state.needPhaseSeparator) {
+                        if (state.hasContent && !state.endsWithNewline && !emittedContent.startsWith('\n')) {
+                            emittedContent = '\n\n' + emittedContent;
+                        }
+                        state.needPhaseSeparator = false;
+                    }
+                    state.hasContent = true;
+                    state.endsWithNewline = emittedContent.endsWith('\n');
+                }
+                if (opts.reasoning) {
+                    state.sawCompletion = false;
+                    if (state.hasContent) state.needPhaseSeparator = true;
+                }
+                if (opts.hasNativeDelta) {
+                    state.sawCompletion = false;
+                    if (state.hasContent) state.needPhaseSeparator = true;
+                }
+                const isAnswerPhase = !delta?.phase || delta.phase === 'answer';
+                if (delta && delta.status === 'finished' && isAnswerPhase) {
+                    state.sawCompletion = true;
+                    if (state.hasContent) state.needPhaseSeparator = true;
+                } else if (delta && ((delta.status && delta.status !== 'finished') || (delta.phase && !isAnswerPhase))) {
+                    state.sawCompletion = false;
+                }
+                if (choice?.finish_reason) {
+                    state.sawCompletion = true;
+                    if (state.hasContent) state.needPhaseSeparator = true;
+                }
+                return emittedContent;
+            };
+            // --- END sse-phase-state mirror ---
+
             const t = data.token;
             if (!t) return { success: false, error: 'Auth token not found' };
 
@@ -1669,13 +1771,29 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
 
                 const reader = response.body.getReader();
                 const decoder = new TextDecoder();
+                const phaseState = createPhaseState();
+                const completionGraceMs = Number.isFinite(data.completionGraceMs) && data.completionGraceMs > 0 ? data.completionGraceMs : 10_000;
                 let buffer = '';
                 let fullContent = '';
                 let fullReasoning = '';
                 let responseId = null;
                 let usage = null;
-                let finished = false;
                 let streamError = null;
+                let graceTimer = null;
+                let graceTimedOut = false;
+                const syncGraceTimer = (sawCompletion) => {
+                    if (sawCompletion) {
+                        if (!graceTimer) {
+                            graceTimer = setTimeout(() => {
+                                graceTimedOut = true;
+                                abortCtl.abort();
+                            }, completionGraceMs);
+                        }
+                    } else if (graceTimer) {
+                        clearTimeout(graceTimer);
+                        graceTimer = null;
+                    }
+                };
 
                 const processBrowserSseLine = (rawLine) => {
                     const trimmedLine = rawLine.trim();
@@ -1683,7 +1801,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                     const jsonStr = trimmedLine.substring(5).trim();
                     if (!jsonStr) return;
                     if (jsonStr === '[DONE]') {
-                        finished = true;
+                        phaseState.finished = true;
                         return;
                     }
                     try {
@@ -1696,7 +1814,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                         const chunkError = classifyChunkError(chunk);
                         if (chunkError) {
                             streamError = { ...chunkError, errorBody: JSON.stringify(chunk) };
-                            finished = true;
+                            phaseState.finished = true;
                             return;
                         }
 
@@ -1705,44 +1823,68 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                         if (chunk.choices && chunk.choices[0]) {
                             const choice = chunk.choices[0];
                             const delta = choice.delta || choice.message;
-                            if (delta && delta.function_call) collectNative(delta.function_call);
-                            if (delta && Array.isArray(delta.tool_calls)) {
+                            let hasNativeDelta = false;
+                            if (delta && delta.function_call) {
+                                hasNativeDelta = true;
+                                collectNative(delta.function_call);
+                            }
+                            if (delta && Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+                                hasNativeDelta = true;
                                 for (const tc of delta.tool_calls) {
                                     const fn = tc.function || tc;
                                     collectNative({ id: tc.id ?? tc.index, name: fn.name, arguments: fn.arguments });
                                 }
                             }
                             const { reasoning, content } = consumeThinking(delta);
-                            fullReasoning += reasoning;
-                            fullContent += content;
-                            if (delta && delta.status === 'finished' && (!delta.phase || delta.phase === 'answer')) finished = true;
-                            if (choice.finish_reason) finished = true;
+                            const emittedContent = applyChoicePhase(phaseState, choice, { content, reasoning, hasNativeDelta });
+                            if (reasoning) fullReasoning += reasoning;
+                            if (emittedContent) fullContent += emittedContent;
                         }
                         if (chunk.usage) usage = chunk.usage;
                     } catch { /* ignore parse errors for individual chunks */ }
                 };
 
-                while (!finished) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    buffer += decoder.decode(value, { stream: true });
-                    const lines = buffer.split('\n');
-                    buffer = lines.pop() || '';
+                try {
+                    while (!phaseState.finished) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
 
-                    for (const line of lines) {
-                        processBrowserSseLine(line);
-                        if (finished) break;
+                        for (const line of lines) {
+                            processBrowserSseLine(line);
+                            if (phaseState.finished) break;
+                        }
+                        if (!phaseState.finished) {
+                            const sawDataFrame = lines.some(l => l.trim().startsWith('data:'));
+                            if (phaseState.sawCompletion) {
+                                if (sawDataFrame) {
+                                    clearTimeout(graceTimer);
+                                    graceTimer = null;
+                                }
+                                syncGraceTimer(true);
+                            } else {
+                                syncGraceTimer(false);
+                            }
+                        }
                     }
+                } catch (readErr) {
+                    if (!(graceTimedOut && phaseState.sawCompletion) || abortCtl.__proxyClientAborted) throw readErr;
+                } finally {
+                    clearTimeout(graceTimer);
+                    graceTimer = null;
                 }
-                if (!finished && buffer.trim()) {
+                if (!phaseState.finished && buffer.trim()) {
                     processBrowserSseLine(buffer);
                 }
+                reader.cancel().catch(() => {});
 
                 if (streamError) {
                     return { success: false, ...streamError };
                 }
 
-                if (!finished) {
+                if (!phaseState.finished && !phaseState.sawCompletion) {
                     return { success: false, error: 'Stream closed before completion', interrupted: true, hasStreamedReasoning: fullReasoning.length > 0 };
                 }
 
@@ -1770,6 +1912,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                     success: true,
                     isTask: false,
                     hasStreamedReasoning: fullReasoning.length > 0,
+                    graceTimedOut,
                     data: resultData
                 };
             }
@@ -1825,6 +1968,9 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
     // Observability for the browser path: logging inside evaluate is impossible
     // (no Node logger in page context), so log structured failures here instead.
     const browserResult = outcome.value;
+    if (browserResult?.graceTimedOut) {
+        logWarn(`[sse-grace] Browser stream idle for ${SSE_COMPLETION_GRACE_MS}ms after completion signal; closing`);
+    }
     if (browserResult && !browserResult.success && (Number(browserResult.status) >= 400 || browserResult.errorBody)) {
         logWarn(`[upstream-error] browser path status=${browserResult.status || 'n/a'}${browserResult.quotaLimited ? ' quota-limit' : ''} model=${payload?.model || 'n/a'} chat_id=${payload?.chat_id || 'n/a'} body=${String(browserResult.errorBody || browserResult.error || '').slice(0, 500)}`);
     }

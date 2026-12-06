@@ -1,15 +1,19 @@
 // Offline checks for audit fixes: usage normalization, model mapping coverage,
 // and truncated SSE stream detection.
 // Also covers R-series regression fixes: R1 (nudge), R3 (429), R4 (history image), R9 (file:// URL).
+import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { normalizeUsage } from '../../src/api/usage.js';
 import { resolveRequestedModel } from '../../src/api/modelMapping.js';
-import { CHAT_MEDIA_MODEL } from '../../src/config.js';
+import { CHAT_MEDIA_MODEL, SSE_COMPLETION_GRACE_MS } from '../../src/config.js';
 import { executeApiRequestWithNodeStreaming, resolveFreshChatInput } from '../../src/api/chat.js';
+import { createSsePhaseState, applySseChoicePhase } from '../../src/api/reasoning.js';
+import { finalizeParsedToolCalls, toolNames, toolRequiredParams } from '../../src/api/toolCalls.js';
 import { attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
 import { classifySseChunkError, classifyJsonErrorBody, rateLimitMessage } from '../../src/api/upstreamErrors.js';
 import { isQuotaLimitDelta } from '../../src/api/quotaLimit.js';
+import { forwardAbortToBrowserFetch } from '../../src/api/resilience.js';
 
 let checks = 0;
 function check(name, fn) {
@@ -150,6 +154,357 @@ console.log('Stream premature EOF detection:');
         assert.equal(res.data.choices[0].message.content, 'hello');
     });
 }
+
+async function runSseChunks(chunks, { allowedToolNames = null, completionGraceMs } = {}) {
+    const savedFetch = globalThis.fetch;
+    const streamed = [];
+    try {
+        const encoder = new TextEncoder();
+        const body = new ReadableStream({
+            start(controller) {
+                for (const c of chunks) controller.enqueue(encoder.encode(c));
+                controller.close();
+            }
+        });
+        globalThis.fetch = async () => new Response(body, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' }
+        });
+        const res = await executeApiRequestWithNodeStreaming(
+            'https://example.invalid/api/v2/chat/completions',
+            { stream: true, model: 'qwen4-max' },
+            'test-token',
+            (text) => streamed.push(text),
+            null,
+            { allowedToolNames, completionGraceMs }
+        );
+        return { res, streamed: streamed.join('') };
+    } finally {
+        globalThis.fetch = savedFetch;
+    }
+}
+
+{
+    const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+    const allowed = toolNames(tools);
+    const required = toolRequiredParams(tools);
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"thinking_summary","extra":{"summary_thought":"checking"}}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"thinking_summary","status":"finished"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Đã xác minh xong, đọc thêm file:"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"","status":"finished"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"function","function_call":{"name":"code_interpreter","arguments":"{\\"code\\":\\"print(1)\\"}"}}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"function","status":"finished"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"```tool_call\\n{\\"name\\":\\"read_file\\",\\"arguments\\":{\\"path\\":\\"index.js\\"}}\\n```"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"","status":"finished"}}]}\n\n'
+    ], { allowedToolNames: allowed });
+    check('multi-phase answer status:finished -> code_interpreter -> tool_call continues to EOF and parses tool', () => {
+        assert.equal(res.success, true);
+        assert.deepEqual(res.data.native_tool_dropped, ['undeclared tool: code_interpreter']);
+        assert.equal(streamed, res.data.choices[0].message.content);
+        const finalized = finalizeParsedToolCalls({
+            content: res.data.choices[0].message.content,
+            nativeCalls: res.data.native_tool_calls,
+            nativeDropped: res.data.native_tool_dropped,
+            allowedToolNames: allowed,
+            requiredToolParams: required
+        });
+        assert.equal(finalized.merged.length, 1);
+        assert.equal(finalized.merged[0].function.name, 'read_file');
+        assert.equal(finalized.cleanText, 'Đã xác minh xong, đọc thêm file:');
+    });
+}
+
+{
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 1."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"function","function_call":{"name":"code_interpreter","arguments":"{}"}},"finish_reason":"tool_calls"}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 2."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n'
+    ]);
+    check('mid-turn finish_reason:tool_calls does not truncate subsequent answer phase', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'Part 1.\n\nPart 2.');
+        assert.equal(streamed, res.data.choices[0].message.content);
+    });
+}
+
+{
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 1."},"finish_reason":"stop"}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 2."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n'
+    ]);
+    check('mid-turn finish_reason:stop does not truncate subsequent answer phase', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'Part 1.\n\nPart 2.');
+        assert.equal(streamed, res.data.choices[0].message.content);
+    });
+}
+
+{
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 1."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"thinking","content":"rethinking"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 2."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n'
+    ]);
+    check('answer -> thinking -> answer without status:finished separates blocks cleanly', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'Part 1.\n\nPart 2.');
+        assert.equal(streamed, res.data.choices[0].message.content);
+    });
+}
+
+{
+    const { res } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 1."}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Part 2 partial"}}]}\n\n'
+    ]);
+    check('stream dropping in second answer phase after prior status:finished fails as interrupted', () => {
+        assert.equal(res.success, false);
+        assert.equal(res.interrupted, true);
+        assert.equal(res.hasStreamedChunks, true);
+    });
+}
+
+{
+    const allowed = new Set(['read_file']);
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"function_call":{"name":"read_file","arguments":"{\\"path\\":\\"a.js\\"}"}},"finish_reason":"tool_calls"}]}\n\n'
+    ], { allowedToolNames: allowed });
+    check('finish_reason:tool_calls followed immediately by EOF still completes', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.native_tool_calls.length, 1);
+        assert.equal(res.data.native_tool_calls[0].function.name, 'read_file');
+        assert.equal(streamed, res.data.choices[0].message.content);
+    });
+}
+
+{
+    const { res, streamed } = await runSseChunks([
+        'data: {"choices":[{"delta":{"phase":"answer","content":"Hi"}}]}\n\n',
+        'data: {"choices":[{"delta":{"phase":"answer","content":"","status":"finished"}}]}\n\n',
+        'data: {"response_id":"resp-late-usage","usage":{"input_tokens":123,"output_tokens":45,"total_tokens":168}}\n\n'
+    ]);
+    check('usage and response_id arriving after answer status:finished are preserved', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'Hi');
+        assert.equal(streamed, res.data.choices[0].message.content);
+        assert.equal(res.data.usage.input_tokens, 123);
+        assert.equal(res.data.usage.output_tokens, 45);
+        assert.equal(res.data.response_id, 'resp-late-usage');
+    });
+}
+
+{
+    const savedFetch = globalThis.fetch;
+    let res;
+    let pingTimer = null;
+    try {
+        const encoder = new TextEncoder();
+        globalThis.fetch = async (_url, init) => {
+            const body = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"phase":"answer","content":"Done"}}]}\n\n'));
+                    controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n'));
+                    pingTimer = setInterval(() => {
+                        try { controller.enqueue(encoder.encode(': ping\n\n')); } catch {}
+                    }, 20);
+                    init?.signal?.addEventListener('abort', () => {
+                        clearInterval(pingTimer);
+                        try { controller.error(new DOMException('Aborted', 'AbortError')); } catch {}
+                    }, { once: true });
+                },
+                cancel() {
+                    clearInterval(pingTimer);
+                }
+            });
+            return new Response(body, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' }
+            });
+        };
+        res = await executeApiRequestWithNodeStreaming(
+            'https://example.invalid/api/v2/chat/completions',
+            { stream: true, model: 'qwen4-max' },
+            'test-token',
+            () => {},
+            null,
+            { completionGraceMs: 120 }
+        );
+    } finally {
+        clearInterval(pingTimer);
+        globalThis.fetch = savedFetch;
+    }
+    check('post-completion grace period closes stream cleanly despite keep-alive : ping frames', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.graceTimedOut, true);
+        assert.equal(res.data.choices[0].message.content, 'Done');
+    });
+}
+
+check('SSE_COMPLETION_GRACE_MS defaults to 10000ms for multi-phase headroom', () => {
+    assert.equal(SSE_COMPLETION_GRACE_MS, 10_000);
+});
+
+async function runSseTimedChunks(events, { allowedToolNames = null, completionGraceMs, signal } = {}) {
+    const savedFetch = globalThis.fetch;
+    const timers = [];
+    const streamed = [];
+    try {
+        const encoder = new TextEncoder();
+        globalThis.fetch = async (_url, init) => {
+            const body = new ReadableStream({
+                start(controller) {
+                    for (const ev of events) {
+                        const t = setTimeout(() => {
+                            try {
+                                if (ev.chunk) controller.enqueue(encoder.encode(ev.chunk));
+                                if (ev.close) controller.close();
+                            } catch {}
+                        }, ev.atMs);
+                        timers.push(t);
+                    }
+                    init?.signal?.addEventListener('abort', () => {
+                        for (const t of timers) clearTimeout(t);
+                        try { controller.error(new DOMException('Aborted', 'AbortError')); } catch {}
+                    }, { once: true });
+                },
+                cancel() {
+                    for (const t of timers) clearTimeout(t);
+                }
+            });
+            return new Response(body, {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' }
+            });
+        };
+        const res = await executeApiRequestWithNodeStreaming(
+            'https://example.invalid/api/v2/chat/completions',
+            { stream: true, model: 'qwen4-max' },
+            'test-token',
+            c => streamed.push(c),
+            null,
+            { allowedToolNames, completionGraceMs, signal }
+        );
+        return { res, streamed: streamed.join('') };
+    } finally {
+        for (const t of timers) clearTimeout(t);
+        globalThis.fetch = savedFetch;
+    }
+}
+
+{
+    const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+    const allowed = toolNames(tools);
+    const required = toolRequiredParams(tools);
+    const { res, streamed } = await runSseTimedChunks([
+        { atMs: 0, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"Let me verify:"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n' },
+        { atMs: 60, chunk: 'data: {"response_id":"resp-rearm"}\n\n' },
+        { atMs: 120, chunk: 'data: {"usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}\n\n' },
+        { atMs: 180, chunk: 'data: {"choices":[{"delta":{"phase":"function","function_call":{"name":"code_interpreter","arguments":"{}"}}}]}\n\n' },
+        { atMs: 240, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"```tool_call\\n{\\"name\\":\\"read_file\\",\\"arguments\\":{\\"path\\":\\"a.js\\"}}\\n```"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n', close: true }
+    ], { allowedToolNames: allowed, completionGraceMs: 200 });
+    check('grace timer resets on each data: frame so total post-completion elapsed > grace keeps multi-phase alive', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.graceTimedOut, false);
+        assert.equal(res.data.response_id, 'resp-rearm');
+        assert.equal(res.data.usage.input_tokens, 50);
+        assert.deepEqual(res.data.native_tool_dropped, ['undeclared tool: code_interpreter']);
+        assert.equal(streamed, res.data.choices[0].message.content);
+        const finalized = finalizeParsedToolCalls({
+            content: res.data.choices[0].message.content,
+            nativeCalls: res.data.native_tool_calls,
+            nativeDropped: res.data.native_tool_dropped,
+            allowedToolNames: allowed,
+            requiredToolParams: required
+        });
+        assert.equal(finalized.merged.length, 1);
+        assert.equal(finalized.merged[0].function.name, 'read_file');
+    });
+}
+
+{
+    const tools = [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }];
+    const allowed = toolNames(tools);
+    const required = toolRequiredParams(tools);
+    const { res, streamed } = await runSseTimedChunks([
+        { atMs: 0, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"Let me check:"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n' },
+        { atMs: 100, chunk: 'data: {"choices":[{"delta":{"phase":"function","function_call":{"name":"code_interpreter","arguments":"{}"}}}]}\n\n' },
+        { atMs: 120, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"```tool_call\\n{\\"name\\":\\"read_file\\",\\"arguments\\":{\\"path\\":\\"b.js\\"}}\\n```"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n', close: true }
+    ], { allowedToolNames: allowed, completionGraceMs: 250 });
+    check('true silence gap shorter than grace keeps multi-phase turn alive', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.graceTimedOut, false);
+        assert.deepEqual(res.data.native_tool_dropped, ['undeclared tool: code_interpreter']);
+        assert.equal(streamed, res.data.choices[0].message.content);
+        const finalized = finalizeParsedToolCalls({
+            content: res.data.choices[0].message.content,
+            nativeCalls: res.data.native_tool_calls,
+            nativeDropped: res.data.native_tool_dropped,
+            allowedToolNames: allowed,
+            requiredToolParams: required
+        });
+        assert.equal(finalized.merged.length, 1);
+        assert.equal(finalized.merged[0].function.name, 'read_file');
+    });
+}
+
+{
+    const { res, streamed } = await runSseTimedChunks([
+        { atMs: 0, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"Prose before gap"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n' },
+        { atMs: 300, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"Late second phase"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n', close: true }
+    ], { completionGraceMs: 120 });
+    check('true silence gap longer than grace closes cleanly with only pre-gap prose (documented limit)', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.graceTimedOut, true);
+        assert.equal(res.data.choices[0].message.content, 'Prose before gap');
+        assert.equal(streamed, 'Prose before gap');
+    });
+}
+
+{
+    const { res, streamed } = await runSseTimedChunks([
+        { atMs: 0, chunk: 'data: {"choices":[{"delta":{"phase":"answer","content":"Trailing"}}]}\n\ndata: {"choices":[{"delta":{"phase":"answer","status":"finished"}}]}\n\n' },
+        { atMs: 20, chunk: ': ping\n\ndata: {"usage":{"input_tokens":77,"output_tokens":3,"total_tokens":80}}' }
+    ], { completionGraceMs: 120 });
+    check('grace timeout still flushes valid trailing data: buffer lacking final newline', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.graceTimedOut, true);
+        assert.equal(res.data.choices[0].message.content, 'Trailing');
+        assert.equal(streamed, 'Trailing');
+        assert.equal(res.data.usage.input_tokens, 77);
+    });
+}
+
+await checkAsync('forwardAbortToBrowserFetch marks __proxyClientAborted before calling abort()', async () => {
+    let sawFlagAtAbort = false;
+    const entry = {
+        aborted: false,
+        abort() {
+            sawFlagAtAbort = this.__proxyClientAborted === true;
+            this.aborted = true;
+        }
+    };
+    const page = {
+        async evaluate(fn, arg) {
+            const prev = globalThis.window;
+            globalThis.window = { __proxyAborts: { 'req-1': entry } };
+            try { return await fn(arg); } finally { globalThis.window = prev; }
+        }
+    };
+    const ac = new AbortController();
+    const dispose = forwardAbortToBrowserFetch(page, 'req-1', ac.signal);
+    ac.abort();
+    await new Promise(r => setTimeout(r, 10));
+    dispose();
+    assert.equal(entry.aborted, true);
+    assert.equal(entry.__proxyClientAborted, true);
+    assert.equal(sawFlagAtAbort, true);
+});
 
 // ---------------------------------------------------------------------------
 // R3: 429 detection — only chunk.code === 'RateLimited' is treated as 429
@@ -428,6 +783,62 @@ check('P4: browser mirror surfaces quota delta as 429 quotaLimited', () => {
     assert.deepEqual(r, { status: 429, quotaLimited: true });
 });
 
+console.log('\nSSE phase-state mirror stays in sync with Node reasoning helper:');
+let phaseMirror = null;
+check('sse-phase-state mirror block extracted from chat.js and reconstructs', () => {
+    const chatSrc = fs.readFileSync('src/api/chat.js', 'utf8');
+    const m = chatSrc.match(/\/\/ --- BEGIN sse-phase-state mirror ---([\s\S]*?)\/\/ --- END sse-phase-state mirror ---/);
+    assert.ok(m, 'sse-phase-state mirror markers must exist in chat.js');
+    phaseMirror = new Function(`${m[1]}\nreturn { createPhaseState, applyChoicePhase };`)();
+    assert.equal(typeof phaseMirror.createPhaseState, 'function');
+    assert.equal(typeof phaseMirror.applyChoicePhase, 'function');
+});
+
+const ssePhaseSequences = [
+    [
+        { choice: { delta: { phase: 'answer', content: 'Hello' } }, content: 'Hello' },
+        { choice: { delta: { phase: 'answer', content: ' world', status: 'finished' } }, content: ' world' }
+    ],
+    [
+        { choice: { delta: { phase: 'answer', content: 'Prose.' } }, content: 'Prose.' },
+        { choice: { delta: { phase: 'answer', status: 'finished' } } },
+        { choice: { delta: { phase: 'function', function_call: { name: 'code_interpreter', arguments: '{}' } } }, hasNativeDelta: true },
+        { choice: { delta: { phase: 'answer', content: '```tool_call\n{}\n```' } }, content: '```tool_call\n{}\n```' },
+        { choice: { delta: { phase: 'answer', status: 'finished' } } }
+    ],
+    [
+        { choice: { delta: { phase: 'answer', content: 'Line 1\n' } }, content: 'Line 1\n' },
+        { choice: { delta: { phase: 'answer', status: 'finished' } } },
+        { choice: { delta: { phase: 'answer', content: 'Line 2' } }, content: 'Line 2' },
+        { choice: { delta: { phase: 'answer', status: 'finished' } } }
+    ],
+    [
+        { choice: { delta: { phase: 'answer', content: 'Part 1.' }, finish_reason: 'stop' }, content: 'Part 1.' },
+        { choice: { delta: { phase: 'answer', content: 'Part 2.' } }, content: 'Part 2.' }
+    ],
+    [
+        { choice: { delta: { phase: 'answer', content: 'Part 1.' } }, content: 'Part 1.' },
+        { choice: { delta: { phase: 'thinking', content: 'hmm' } }, reasoning: 'hmm' },
+        { choice: { delta: { phase: 'answer', content: 'Part 2.' } }, content: 'Part 2.' },
+        { choice: { delta: { phase: 'answer', status: 'finished' } } }
+    ]
+];
+
+check('sse-phase-state mirror matches Node applySseChoicePhase on all sequences', () => {
+    for (const seq of ssePhaseSequences) {
+        const nodeState = createSsePhaseState();
+        const browserState = phaseMirror.createPhaseState();
+        let nodeText = '';
+        let browserText = '';
+        for (const step of seq) {
+            nodeText += applySseChoicePhase(nodeState, step.choice, step);
+            browserText += phaseMirror.applyChoicePhase(browserState, step.choice, step);
+            assert.deepEqual(browserState, nodeState);
+        }
+        assert.equal(browserText, nodeText);
+    }
+});
+
 // ---------------------------------------------------------------------------
 // P4: 429 cooldown message from RateLimited `num` (hours)
 // ---------------------------------------------------------------------------
@@ -536,9 +947,50 @@ check('chat.js handleApiError forwards input.systemMessage and preserves normali
     assert.ok(chatSrc.includes('input.systemMessage !== undefined ? input.systemMessage : systemMessage'));
     assert.ok(chatSrc.includes('sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage'));
     assert.ok(chatSrc.includes('response.data.tool_calls_normalized = finalized.merged'));
+
+    const nodeStart = chatSrc.indexOf('export async function executeApiRequestWithNodeStreaming(');
+    const nodeEnd = chatSrc.indexOf('export function loadBaxiaHeaders(');
+    const browserStart = chatSrc.indexOf('async function executeApiRequest(');
+    const browserEnd = chatSrc.indexOf('export async function resolveFreshChatInput(');
+    assert.ok(nodeStart !== -1 && nodeEnd > nodeStart);
+    assert.ok(browserStart !== -1 && browserEnd > browserStart);
+    const nodeSrc = chatSrc.slice(nodeStart, nodeEnd);
+    const browserSrc = chatSrc.slice(browserStart, browserEnd);
+
+    const graceStart = nodeSrc.indexOf('const syncGraceTimer');
+    const graceEnd = nodeSrc.indexOf('const onClientAbort');
+    assert.ok(graceStart !== -1 && graceEnd > graceStart);
+    const nodeGraceBlock = nodeSrc.slice(graceStart, graceEnd);
+    assert.ok(nodeGraceBlock.includes('clearTimeout(idleTimer);'));
+    assert.ok(nodeGraceBlock.includes('idleTimer = null;'));
+
+    for (const [label, slice] of [['Node', nodeSrc], ['browser', browserSrc]]) {
+        assert.ok(slice.includes('if (!phaseState.finished && !phaseState.sawCompletion)'), `${label} missing EOF guard`);
+        assert.ok(slice.includes('if (!phaseState.finished && buffer.trim())'), `${label} missing trailing buffer flush`);
+        assert.ok(slice.includes('const sawDataFrame = lines.some'), `${label} missing sawDataFrame check`);
+        assert.ok(slice.includes('if (sawDataFrame) {'), `${label} missing re-arm branch`);
+        assert.ok(slice.includes('graceTimedOut,'), `${label} missing graceTimedOut in return`);
+    }
+    assert.ok(nodeSrc.includes('if (!(graceTimedOut && phaseState.sawCompletion) || options.signal?.aborted)'));
+    assert.ok(browserSrc.includes('if (!(graceTimedOut && phaseState.sawCompletion) || abortCtl.__proxyClientAborted) throw readErr;'));
+    assert.ok(browserSrc.includes(': 10_000;'));
 });
 
-const TOTAL_NEW = 2 + 4 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5 + 4 + 3; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system
+check('every verify-*.mjs importing logger-backed modules imports isolate-test-logs.mjs first', () => {
+    const dir = new URL('.', import.meta.url);
+    const loggerImportRe = /\bimport(?:\s+[^;'"]*\bfrom\s+|\s*\(\s*)['"][^'"]*src\/(?:api\/(?:chat|chatHistory|fileUpload|imageGeneration|routes|sessionSync)\.js|browser\/|logger\/)/;
+    const isolateImportRe = /\bimport\s+['"]\.\/isolate-test-logs\.mjs['"]\s*;/;
+    for (const f of fs.readdirSync(dir).filter(n => /^verify-.*\.mjs$/.test(n))) {
+        const src = fs.readFileSync(new URL(f, dir), 'utf8');
+        const loggerMatch = loggerImportRe.exec(src);
+        if (!loggerMatch) continue;
+        const isoMatch = isolateImportRe.exec(src);
+        assert.ok(isoMatch, `${f} loads logger-backed module without importing ./isolate-test-logs.mjs`);
+        assert.ok(isoMatch.index < loggerMatch.index, `${f} must import ./isolate-test-logs.mjs BEFORE any logger-backed import`);
+    }
+});
+
+const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

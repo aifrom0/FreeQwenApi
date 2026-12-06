@@ -346,7 +346,10 @@ export function forwardAbortToBrowserFetch(page, abortId, signal) {
                 await page.evaluate((id) => {
                     const registry = window.__proxyAborts;
                     const controller = registry && registry[id];
-                    if (controller) controller.abort();
+                    if (controller) {
+                        controller.__proxyClientAborted = true;
+                        controller.abort();
+                    }
                     return Boolean(controller);
                 }, abortId);
             } catch { /* page or frame is gone: nothing left to cancel */ }
