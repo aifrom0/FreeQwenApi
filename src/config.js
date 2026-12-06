@@ -67,10 +67,6 @@ export const TOOL_SOFT_NUDGE = (process.env.TOOL_SOFT_NUDGE || 'bare').trim().to
 // Opt-in: map an unsupported model name on /chat/completions to DEFAULT_MODEL (with a warning)
 // instead of a 400. Useful for clients that send title/summary requests with their own model name.
 export const FALLBACK_UNKNOWN_MODEL = toBoolean(process.env.FALLBACK_UNKNOWN_MODEL);
-// Opt-in: split stateless multi-turn requests (e.g. OpenCode/Cline) into two Qwen user messages
-// `[historyMessage, currentTurnMessage]` instead of flattening the entire transcript into one.
-// Tool instructions/schemas still stay in `payload.system_message`.
-export const SPLIT_HISTORY_USER_MESSAGE = toBoolean(process.env.SPLIT_HISTORY_USER_MESSAGE);
 
 // --- Paths (relative to project root) --------------------------------------
 export const SESSION_DIR = process.env.SESSION_DIR || 'session';
@@ -99,6 +95,16 @@ export const ALLOW_UNSCOPED_SESSION_CHAT_RESTORE = toBoolean(process.env.ALLOW_U
 export const USE_RESPONSE_ID_PARENT = process.env.USE_RESPONSE_ID_PARENT === undefined
     ? true
     : toBoolean(process.env.USE_RESPONSE_ID_PARENT);
+const SPLIT_HISTORY_USER_MESSAGE_ENV = toBoolean(process.env.SPLIT_HISTORY_USER_MESSAGE);
+// Opt-in: split stateless multi-turn requests (e.g. OpenCode/Cline) into two Qwen user messages
+// `[historyMessage, currentTurnMessage]` instead of flattening the entire transcript into one.
+// Disabled automatically when USE_RESPONSE_ID_PARENT=true because Qwen v2 only persists
+// messages[1] on its chat tree, so Turn 2+ chaining off Turn 1's response_id would drop
+// messages[0] (history). Re-enable only with USE_RESPONSE_ID_PARENT=false.
+export const SPLIT_HISTORY_USER_MESSAGE = USE_RESPONSE_ID_PARENT
+    ? false
+    : SPLIT_HISTORY_USER_MESSAGE_ENV;
+export const SPLIT_HISTORY_OVERRIDDEN_BY_SESSION = USE_RESPONSE_ID_PARENT && SPLIT_HISTORY_USER_MESSAGE_ENV;
 // 0 is a real value here (0 = no idle expiry / unlimited sessions / unlimited turns), so these
 // must not use `|| default`.
 function nonNegativeIntEnv(name, fallback) {

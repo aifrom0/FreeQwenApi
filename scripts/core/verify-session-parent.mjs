@@ -3,6 +3,7 @@
 // stale chat/parent detection, and SSE response.created parsing.
 import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import {
     SessionStore,
@@ -546,6 +547,29 @@ check('static wiring of the review fixes (routes.js / chat.js / index.js / confi
     assert.ok(indexSrc.includes('drainSessionChats('));
     assert.ok(indexSrc.indexOf('drainSessionChats(') < indexSrc.indexOf('shutdownBrowser(), new Promise'));
     assert.ok(configSrc.includes('SESSION_ALLOW_UNSCOPED'));
+    assert.ok(configSrc.includes('SPLIT_HISTORY_OVERRIDDEN_BY_SESSION'));
+});
+
+check('SPLIT_HISTORY_USER_MESSAGE is forced off when USE_RESPONSE_ID_PARENT=true', () => {
+    const configUrl = new URL('../../src/config.js', import.meta.url).href;
+    const readFlag = (envOverrides) => {
+        const env = { ...process.env };
+        for (const [k, v] of Object.entries(envOverrides)) {
+            if (v === undefined) delete env[k];
+            else env[k] = v;
+        }
+        return JSON.parse(
+            execFileSync(
+                process.execPath,
+                ['--input-type=module', '-e', `import * as cfg from ${JSON.stringify(configUrl)}; console.log(JSON.stringify({ useResp: cfg.USE_RESPONSE_ID_PARENT, split: cfg.SPLIT_HISTORY_USER_MESSAGE, overridden: cfg.SPLIT_HISTORY_OVERRIDDEN_BY_SESSION }));`],
+                { env, encoding: 'utf8' }
+            ).trim()
+        );
+    };
+    assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: undefined, SPLIT_HISTORY_USER_MESSAGE: '1' }), { useResp: true, split: false, overridden: true });
+    assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'true', SPLIT_HISTORY_USER_MESSAGE: '1' }), { useResp: true, split: false, overridden: true });
+    assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'false', SPLIT_HISTORY_USER_MESSAGE: '1' }), { useResp: false, split: true, overridden: false });
+    assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'false', SPLIT_HISTORY_USER_MESSAGE: '0' }), { useResp: false, split: false, overridden: false });
 });
 
 console.log(`\nchecks: ${checks}`);

@@ -8,7 +8,7 @@ import { getAvailableModelsFromFile, getApiKeys } from './src/api/chat.js';
 import { syncModels } from './scripts/core/sync_models.js';
 import { logHttpRequest, logInfo, logError, logWarn } from './src/logger/index.js';
 import { FORGETMEAI_WATERMARK } from './src/utils/branding.js';
-import { PORT, HOST } from './src/config.js';
+import { PORT, HOST, SPLIT_HISTORY_OVERRIDDEN_BY_SESSION } from './src/config.js';
 
 const app = express();
 
@@ -115,6 +115,9 @@ async function startServer() {
 `);
 
     logInfo('Starting server (single-account mode)...');
+    if (SPLIT_HISTORY_OVERRIDDEN_BY_SESSION) {
+        logWarn('[config] SPLIT_HISTORY_USER_MESSAGE=1 ignored while USE_RESPONSE_ID_PARENT=true (Turn 1 keeps history in a single user node so Turn 2+ retains full context).');
+    }
 
     // Qwen blocks headless automation (CDP evaluate hangs). Allow a headed run
     // via QWEN_VISIBLE=1 so the page renders normally and any one-time
