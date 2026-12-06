@@ -1143,10 +1143,12 @@ check('splitStatelessHistoryTurns: trailing tool turn splits before tools, emits
     assert.ok(!split.historyMessage.includes('const PORT = 3264;'));
     assert.ok(split.currentMessage.startsWith('[Tool results] System output for your previous tool_call(s). Not from the human.'));
     assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c1 ===\nconst PORT = 3264;\n=== END RESULT c1 ==='));
-    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ===\n(no result returned; you may retry this call)'));
+    assert.ok(split.currentMessage.includes('=== RESULT tool=read_file id=c2 MISSING ===\n(no result was returned)'));
     assert.ok(!split.currentMessage.includes('Continue the task from where you left off.'));
+    assert.ok(!split.currentMessage.includes('Keep answering'));
     assert.ok(split.systemMessage.includes('Continue the task from where you left off.'));
-    assert.ok(split.currentMessage.includes('[Current task] The human\'s latest request, which you are still working on: "Inspect index.js and package.json for port config".'));
+    assert.ok(split.systemMessage.includes('Keep answering any request quoted under [Current task]'));
+    assert.ok(split.currentMessage.includes('[Current task] The human\'s latest request: "Inspect index.js and package.json for port config".'));
 });
 
 check('splitStatelessHistoryTurns: trailing tool followed by final user splits at final user (Branch A)', () => {
@@ -1205,7 +1207,7 @@ check('splitQwenToolPrompt emits continuation instruction in systemMessage only 
     assert.ok(!trailingTool.currentMessage.includes('Continue the task from where you left off.'));
 });
 
-check('splitStatelessHistoryTurns: toolFormat="text" renders neutral labels without tool_call fences', () => {
+check('splitStatelessHistoryTurns: toolFormat="text" renders neutral labels without tool_call fences and leaves trailing tool unsplit', () => {
     const msgs = [
         { role: 'user', content: 'Check a.js' },
         { role: 'assistant', content: 'Reading', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }] },
@@ -1218,6 +1220,12 @@ check('splitStatelessHistoryTurns: toolFormat="text" renders neutral labels with
     assert.ok(out.historyMessage.includes('Assistant tool calls:'));
     assert.ok(out.historyMessage.includes('Tool result (read_file): body'));
     assert.equal(out.currentMessage, 'Summarize');
+
+    // Non-tool requests ending in role: 'tool' fall back to folded transcript cleanly.
+    const toolTailText = splitStatelessHistoryTurns(msgs.slice(0, 3), { toolFormat: 'text' });
+    assert.equal(toolTailText.splitIndex, -1);
+    assert.equal(toolTailText.historyMessage, null);
+    assert.equal(toolTailText.isToolContinuation, false);
 });
 
 check('splitStatelessHistoryTurns: escapes double quotes inside [Current task] and clips at taskAnchorChars', () => {
@@ -1229,7 +1237,7 @@ check('splitStatelessHistoryTurns: escapes double quotes inside [Current task] a
     ];
     const out = splitStatelessHistoryTurns(msgs, { taskAnchorChars: 40 });
     assert.ok(out.currentMessage.includes('say \\"hello\\"'));
-    assert.ok(out.currentMessage.includes(' ...". Keep answering THIS request'));
+    assert.ok(out.currentMessage.endsWith(' ...".'));
 });
 
 check('hasHallucinatedToolResult detects === RESULT tool=... === markers outside fences only', () => {

@@ -1247,7 +1247,7 @@ function _serializeMessages(messages, {
 }
 
 const DEFAULT_TASK_ANCHOR_CHARS = 500;
-const _TOOL_CONTINUATION_SYSTEM = 'Continue the task from where you left off. Call more tools with a ```tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back.';
+const _TOOL_CONTINUATION_SYSTEM = 'Continue the task from where you left off. Call more tools with a ```tool_call block if needed; otherwise give the final answer as plain text. Do not repeat calls you already have results for, and do not echo the results back. Keep answering any request quoted under [Current task]; ignore unrelated earlier topics. You may retry any call whose result is marked MISSING.';
 
 function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS) {
     if (!limit || limit <= 0 || !Array.isArray(historyMessages)) return '';
@@ -1258,7 +1258,7 @@ function _findTaskAnchorText(historyMessages, limit = DEFAULT_TASK_ANCHOR_CHARS)
         if (!text) continue;
         const rawClipped = text.length > limit ? `${text.slice(0, limit).trimEnd()} ...` : text;
         const clipped = rawClipped.replace(/"/g, '\\"');
-        return `\n\n[Current task] The human's latest request, which you are still working on: "${clipped}". Keep answering THIS request; ignore unrelated earlier topics in any attached history.`;
+        return `\n\n[Current task] The human's latest request: "${clipped}".`;
     }
     return '';
 }
@@ -1287,7 +1287,7 @@ function _formatToolContinuationTurn(messages, tailItems, prevAssistant, history
             const tcid = String(tc?.id || '');
             if (tcid && !seenIds.has(tcid)) {
                 const name = tc?.function?.name || 'tool';
-                blocks.push(`=== RESULT tool=${name} id=${tcid} MISSING ===\n(no result returned; you may retry this call)`);
+                blocks.push(`=== RESULT tool=${name} id=${tcid} MISSING ===\n(no result was returned)`);
             }
         }
     }
@@ -1342,6 +1342,12 @@ export function splitStatelessHistoryTurns(messages, { taskAnchorChars = DEFAULT
     }
 
     if (last.role === 'tool') {
+        // Non-tool requests (no # Tool Use / no _TOOL_CONTINUATION_SYSTEM) keep
+        // trailing tool turns folded via buildStatelessTranscript instead of emitting
+        // orphaned === RESULT === blocks without continuation instructions.
+        if (toolFormat === 'text') {
+            return { historyMessage: null, currentMessage: null, splitIndex: -1, isToolContinuation: false };
+        }
         let lastAssistantPos = -1;
         for (let k = indexed.length - 1; k >= 0; k--) {
             if (indexed[k].role === 'assistant') {
