@@ -13,8 +13,7 @@ import {
 } from './reasoning.js';
 import {
     createNativeToolCallAccumulator, collectNativeCall, flushNativeToolCalls,
-    parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall,
-    enforceToolChoice,
+    finalizeParsedToolCalls, toolNames, toolRequiredParams, shouldRetryToolCall,
     forcedToolName,
     softNudgeAllowed,
     isHallucinatedToolResultDrop,
@@ -2019,24 +2018,20 @@ function finalizeToolCallsInResponse(response, allowedToolNames, requiredToolPar
         return { merged: [], dropped: [], textDropped: [], cleanText: '' };
     }
     const content = response.data.choices?.[0]?.message?.content || '';
-    const nativeCalls = Array.isArray(response.data.native_tool_calls) ? response.data.native_tool_calls : [];
-    const nativeDropped = Array.isArray(response.data.native_tool_dropped) ? response.data.native_tool_dropped : [];
-    const parsed = parseToolCalls(content, allowedToolNames, requiredToolParams);
-    const hallucinated = parsed.dropped.some(isHallucinatedToolResultDrop);
-    // Declared is not enough: a forced tool_choice permits exactly one tool.
-    // Also suppress native calls if the model fabricated `[Tool result for ...]` in text.
-    const choice = hallucinated
-        ? { calls: [], dropped: nativeCalls.length > 0 ? ['native tool calls suppressed due to hallucinated tool result'] : [] }
-        : enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
-    const merged = choice.calls;
-    const dropped = [...nativeDropped, ...parsed.dropped, ...choice.dropped];
-
-    if (merged.length > 0) response.data.tool_calls_normalized = merged;
-    else delete response.data.tool_calls_normalized;
-    if (dropped.length > 0) response.data.tool_calls_dropped = dropped;
+    const finalized = finalizeParsedToolCalls({
+        content,
+        nativeCalls: response.data.native_tool_calls,
+        nativeDropped: response.data.native_tool_dropped,
+        allowedToolNames,
+        requiredToolParams,
+        toolChoice
+    });
+    // Keep array (even []) so resolveToolCalls() reuses this pass instead of re-parsing content.
+    response.data.tool_calls_normalized = finalized.merged;
+    response.data.tool_calls_dropped = finalized.dropped;
     // Prose around the call must survive even when normalized calls are present.
-    response.data.tool_calls_clean_text = parsed.text;
-    return { merged, dropped, textDropped: [...parsed.dropped, ...choice.dropped], cleanText: parsed.text };
+    response.data.tool_calls_clean_text = finalized.cleanText;
+    return finalized;
 }
 
 export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null, parentId = null, files = null, tools = null, toolChoice = null, systemMessage = null, chatType = 't2t', size = null, waitForCompletion = true, retryCount = 0, onChunk = null, options = {}) {

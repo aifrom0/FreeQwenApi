@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { normalizeUsage } from '../../src/api/usage.js';
 import { resolveRequestedModel } from '../../src/api/modelMapping.js';
 import { CHAT_MEDIA_MODEL } from '../../src/config.js';
-import { executeApiRequestWithNodeStreaming } from '../../src/api/chat.js';
+import { executeApiRequestWithNodeStreaming, resolveFreshChatInput } from '../../src/api/chat.js';
 import { attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
 import { classifySseChunkError, classifyJsonErrorBody, rateLimitMessage } from '../../src/api/upstreamErrors.js';
 import { isQuotaLimitDelta } from '../../src/api/quotaLimit.js';
@@ -492,7 +492,52 @@ await checkAsync('P4: non-SSE 200 with nested data.code error -> 500', async () 
     assert.equal(res.status, 500);
 });
 
-const TOTAL_NEW = 2 + 4 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5 + 4; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json, G1-media
+// ---------------------------------------------------------------------------
+// Fresh-chat systemMessage forwarding + chat.js handleApiError wiring
+// ---------------------------------------------------------------------------
+console.log('\nFresh-chat systemMessage forwarding & chat.js wiring:');
+await checkAsync('resolveFreshChatInput forwards rebuilt systemMessage across first and second retries', async () => {
+    const first = await resolveFreshChatInput(
+        {
+            prepareFreshChat: async () => ({
+                message: 'rebuilt user turn',
+                systemMessage: 'rebuilt system prompt',
+                files: [{ id: 'f1' }],
+                tokenObj: { token: 't1' }
+            })
+        },
+        'orig user',
+        []
+    );
+    assert.equal(first.message, 'rebuilt user turn');
+    assert.equal(first.systemMessage, 'rebuilt system prompt');
+    assert.equal(first.options.freshSystemMessage, 'rebuilt system prompt');
+
+    const second = await resolveFreshChatInput(first.options, 'orig user', first.files);
+    assert.equal(second.message, 'rebuilt user turn');
+    assert.equal(second.systemMessage, 'rebuilt system prompt');
+});
+
+await checkAsync('resolveFreshChatInput forwards explicit systemMessage=null across retries (clears old system)', async () => {
+    const first = await resolveFreshChatInput(
+        { prepareFreshChat: async () => ({ message: 'm', systemMessage: null, files: [] }) },
+        'orig',
+        []
+    );
+    assert.equal(first.systemMessage, null);
+    assert.equal(first.options.freshSystemMessage, null);
+
+    const second = await resolveFreshChatInput(first.options, 'orig', first.files);
+    assert.equal(second.systemMessage, null);
+});
+
+check('chat.js handleApiError forwards input.systemMessage on fresh-chat retry (wiring)', () => {
+    const chatSrc = fs.readFileSync(new URL('../../src/api/chat.js', import.meta.url), 'utf8');
+    assert.ok(chatSrc.includes('input.systemMessage !== undefined ? input.systemMessage : systemMessage'));
+    assert.ok(chatSrc.includes('sendMessage(input.message, model, null, null, input.files, tools, toolChoice, nextSystemMessage'));
+});
+
+const TOTAL_NEW = 2 + 4 + 2 + 2 + 1 + 4 + 1 + 6 + 4 + 5 + 4 + 3; // usage, models, EOF, R3, R3b, R9, R4, P4-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

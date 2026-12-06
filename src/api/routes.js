@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import { FORGETMEAI_WATERMARK } from '../utils/branding.js';
 import { applySessionSync, getSessionSyncStatus } from './sessionSync.js';
 import { reasoningOptionsFromEffort } from './reasoning.js';
-import { parseToolCalls, mergeToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
+import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { normalizeUsage } from './usage.js';
 import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
 
@@ -663,31 +663,33 @@ function normalizeOpenAIToolCalls(toolCalls = []) {
 function resolveToolCalls(result, combinedTools, toolChoice = null) {
     if (toolChoice === 'none') return { calls: [], dropped: [], cleanText: '' };
     if (!Array.isArray(combinedTools) || combinedTools.length === 0) return { calls: [], dropped: [], cleanText: '' };
-    const allowed = toolNames(combinedTools);
-    const required = toolRequiredParams(combinedTools);
-    const nativeCalls = Array.isArray(result?.native_tool_calls) ? result.native_tool_calls : [];
     const normalized = Array.isArray(result?.tool_calls_normalized) ? result.tool_calls_normalized : null;
     if (normalized) {
         // chat.js sends the prose with the fence/JSON removed; keep it instead
         // of silently dropping it when tool_calls are present.
         const choice = enforceToolChoice(normalized, toolChoice);
+        const priorDropped = Array.isArray(result?.tool_calls_dropped)
+            ? result.tool_calls_dropped
+            : (result?.native_tool_dropped || []);
         return {
             calls: normalizeOpenAIToolCalls(choice.calls),
-            dropped: [...(result?.tool_calls_dropped || result?.native_tool_dropped || []), ...choice.dropped],
-            cleanText: typeof result?.tool_calls_clean_text === 'string' ? result.tool_calls_clean_text : ''
+            dropped: [...priorDropped, ...choice.dropped],
+            cleanText: typeof result?.tool_calls_clean_text === 'string' ? result.tool_calls_clean_text.trim() : ''
         };
     }
-    const content = result?.choices?.[0]?.message?.content || '';
-    const parsed = parseToolCalls(content, allowed, required);
-    const hallucinated = parsed.dropped.some(isHallucinatedToolResultDrop);
-    const choice = hallucinated
-        ? { calls: [], dropped: nativeCalls.length > 0 ? ['native tool calls suppressed due to hallucinated tool result'] : [] }
-        : enforceToolChoice(mergeToolCalls(nativeCalls, parsed.calls), toolChoice);
-    const calls = normalizeOpenAIToolCalls(choice.calls);
-    const dropped = [...(result?.native_tool_dropped || []), ...parsed.dropped, ...choice.dropped];
-    // parsed.text is the prose with fence blocks stripped out
-    const cleanText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
-    return { calls, dropped, cleanText };
+    const finalized = finalizeParsedToolCalls({
+        content: result?.choices?.[0]?.message?.content || '',
+        nativeCalls: result?.native_tool_calls,
+        nativeDropped: result?.native_tool_dropped,
+        allowedToolNames: toolNames(combinedTools),
+        requiredToolParams: toolRequiredParams(combinedTools),
+        toolChoice
+    });
+    return {
+        calls: normalizeOpenAIToolCalls(finalized.merged),
+        dropped: finalized.dropped,
+        cleanText: finalized.cleanText
+    };
 }
 
 function buildOpenAIToolResponse(result, mappedModel, toolCalls, cleanText = '', reasoning = '', usageContext = {}) {
