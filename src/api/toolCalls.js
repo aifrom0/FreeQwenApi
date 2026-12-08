@@ -1492,15 +1492,23 @@ export function buildContinuationDeltaPrompt(messages, baseN = 0, {
         }
         messageContent = _formatToolContinuationTurn(messages, tailItems, prevAssistant, historySlice, taskAnchorChars);
     } else {
+        // A delta that still carries plain assistant text (a reply the client kept after Stop, or the history
+        // after an edited assistant message) is rendered as a labelled transcript: bare user text followed by
+        // "assistant: ..." would be ambiguous.
+        const labelled = tailItems.some(item => item.role === 'assistant' && _stringifyContent(item.m.content).trim());
         const parts = [];
         for (const { m, role } of tailItems) {
             const content = _stringifyContent(m.content);
             if (!content || !content.trim()) continue;
             if (role === 'system') parts.push(`[System instruction]: ${content}`);
-            else if (role === 'user') parts.push(content);
+            else if (role === 'user') parts.push(labelled ? `User: ${content}` : content);
+            else if (role === 'assistant') parts.push(`Assistant: ${content}`);
             else parts.push(`${role}: ${content}`);
         }
         messageContent = parts.join('\n\n');
+        if (labelled && messageContent) {
+            messageContent = `[Turns since your last recorded reply, oldest first. Answer the last User message.]\n\n${messageContent}`;
+        }
     }
 
     // The tool_choice instruction is NOT appended here: _buildToolUseBlock() already puts it into the

@@ -10,7 +10,8 @@ import {
     nonStreamErrorBody,
     retryWouldDuplicateOutput,
     abortSignalPromise,
-    forwardAbortToBrowserFetch
+    forwardAbortToBrowserFetch,
+    stripApiVersion
 } from '../../src/api/resilience.js';
 import { softNudgeAllowed, toolChoiceRequiresCall, describeMissingToolCall } from '../../src/api/toolCalls.js';
 
@@ -226,7 +227,65 @@ check('the in-page fetch gets the signal, the registry is cleaned, and the race 
     assert.ok(src.includes('forwardAbortToBrowserFetch(page, abortId, options.signal)'));
 });
 
-const TOTAL = 6 + 8 + 1 + 3 + 3 + 7;
+console.log('Stop / captcha notice while creating a chat:');
+check('createChatV2 takes the caller options and every recursive retry passes them on (wiring)', () => {
+    const src = readSrc('chat.js').replace(/\r\n/g, '\n');   // the checkout may be CRLF
+    assert.ok(src.includes('authRetried = false, options = {}) {'));
+    const start = src.indexOf('export async function createChatV2(');
+    const body = src.slice(start, src.indexOf('\n}\n', start));
+    const recursive = body.match(/return createChatV2\([^;]*\);/g) || [];
+    assert.ok(recursive.length >= 6, `found ${recursive.length} recursive calls`);
+    for (const call of recursive) assert.ok(call.endsWith('options);'), call);
+    assert.ok(!/waitForCaptchaClear\(page\);/.test(body), 'an unbounded default captcha wait is still there');
+    assert.equal((body.match(/waitForCreateChatCaptcha\(page, options\)/g) || []).length, 2);
+    assert.ok((body.match(/options\.signal\?\.aborted/g) || []).length >= 2);
+});
+check('sendMessage hands Stop, the captcha notice and the wait length to chat creation and returns a plain abort (wiring)', () => {
+    const src = readSrc('chat.js').replace(/\r\n/g, '\n');
+    const at = src.indexOf("createChatV2(model, 'New chat', 0, chatType, tokenObj, false, false, {");
+    assert.ok(at > 0, 'sendMessage no longer passes options to createChatV2');
+    const call = src.slice(at, at + 800);
+    assert.ok(call.includes('signal: options.signal'));
+    assert.ok(call.includes("captchaNotify: typeof options.onCaptcha === 'function' ? options.onCaptcha : null"), 'the captcha notice must stay out-of-band (never onChunk)');
+    assert.ok(call.includes('captchaWaitMs: captchaWaitMs(options)'));
+    assert.ok(call.includes("if (newChatResult.aborted) return { error: 'Client disconnected', aborted: true, chatId };"));
+});
+
+console.log('API version prefix (/v1 /v2) is stripped from the path only:');
+check('stripApiVersion drops /v1 /v2 segments and repeated slashes in the pathname', () => {
+    assert.equal(stripApiVersion('/v1/chat/completions'), '/chat/completions');
+    assert.equal(stripApiVersion('/v2/models'), '/models');
+    assert.equal(stripApiVersion('/chat/completions'), '/chat/completions');
+    assert.equal(stripApiVersion('//v1//chats//x'), '/chats/x');
+    assert.equal(stripApiVersion('/v1'), '/');
+    assert.equal(stripApiVersion('/v10/models'), '/v10/models');
+});
+check('the query string is data: a URL inside it keeps its /v2 segment and its double slash', () => {
+    const cdn = '/download?url=https://cdn.qwenlm.ai/output/v2/t2i/x.png';
+    assert.equal(stripApiVersion(cdn), cdn);
+    assert.equal(stripApiVersion('/v1/download?url=https://a.example/v1/b'), '/download?url=https://a.example/v1/b');
+    assert.equal(stripApiVersion('/v2/chats?x=/v1//y'), '/chats?x=/v1//y');
+});
+check('routes.js delegates to stripApiVersion instead of rewriting the whole req.url (wiring)', () => {
+    const src = readSrc('routes.js');
+    assert.ok(src.includes('req.url = stripApiVersion(req.url);'));
+    assert.ok(!src.includes("req.url.replace(/\\/v[12]"), 'the inline /v1 /v2 rewrite is back');
+});
+
+check('Stop reaches the create-chat POST inside the tab and stops every retry (wiring)', () => {
+    const src = readSrc('chat.js').replace(/\r\n/g, '\n');
+    const body = src.slice(src.indexOf('export async function createChatV2('));
+    const guard = body.indexOf("if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true };");
+    assert.ok(guard > 0 && guard < body.indexOf('await ensureBrowserConnection()'), 'no abort guard before an attempt starts');
+    assert.ok(body.includes('forwardAbortToBrowserFetch(page, abortId, options.signal)'));
+    assert.ok(body.includes('window.__proxyAborts[data.abortId] = abortCtl') && body.includes('signal: abortCtl.signal'));
+    assert.ok(body.includes('.finally(disposeAbortFetch)'));
+    const afterPost = body.indexOf('options.signal?.aborted && !(result.success && result.data?.success)');
+    assert.ok(afterPost > 0 && afterPost < body.indexOf('isWafRejectionResponse({ ...result'), 'the abort check must precede every retry branch');
+    assert.ok(body.includes("} catch (error) {\n        // Stop while the attempt was failing"), 'the catch/protocol-timeout retry must check Stop first');
+});
+
+const TOTAL = 6 + 8 + 1 + 3 + 3 + 7 + 2 + 3 + 1;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

@@ -125,6 +125,19 @@ export const SESSION_ALLOW_UNSCOPED = process.env.SESSION_ALLOW_UNSCOPED === und
 export const SESSION_FORK_ON_REWIND = process.env.SESSION_FORK_ON_REWIND === undefined
     ? true
     : toBoolean(process.env.SESSION_FORK_ON_REWIND);
+// Keep continuing a session when the delta still holds plain assistant text (e.g. the client kept the
+// half-written reply after the user pressed Stop). Off = legacy behaviour: `bad_delta` -> new chat with
+// the full history. Used wherever a session we already know is matched: history-prefix (unscoped /\n// conversation_id) and explicit chat id / parent id.
+export const SESSION_ASSISTANT_DELTA = process.env.SESSION_ASSISTANT_DELTA === undefined
+    ? true
+    : toBoolean(process.env.SESSION_ASSISTANT_DELTA);
+// Compare earlier plain-text assistant messages (format-insensitive) before reusing a session. When the
+// client edited one, Qwen still holds the old text, so the context is rebuilt instead of continued. With explicit
+// chat/parent ids the same applies to a client that re-sends the whole history after editing it (user or assistant).
+// Off = legacy behaviour (assistant text ignored unless several sessions compete).
+export const SESSION_VERIFY_ASSISTANT_TEXT = process.env.SESSION_VERIFY_ASSISTANT_TEXT === undefined
+    ? true
+    : toBoolean(process.env.SESSION_VERIFY_ASSISTANT_TEXT);
 // Qwen chat history cleanup mode for proxy-created Qwen chats.
 //   all / 1 / true     (default) - delete chats created by this proxy after response;
 //   failed             - delete only failed/errored chats;

@@ -12,7 +12,8 @@ import {
     fpMessage,
     ctxHash,
     commonPrefix,
-    turnChatOwnership
+    turnChatOwnership,
+    looseText
 } from '../../src/api/sessionStore.js';
 import { buildContinuationDeltaPrompt, splitQwenToolPrompt } from '../../src/api/toolCalls.js';
 import { isStaleChatOrParentError, isWeakStaleChatSignal } from '../../src/api/resilience.js';
@@ -463,16 +464,16 @@ check('#13 ctxHash includes the model (empty model keeps the legacy value); chan
     assert.equal(store.plan({ messages: m2, clientKey: 'ck', tools: TOOLS, model: 'qwen3.8-max' }).kind, 'new');
 });
 
-check('#16 unscoped: fingerprint veto needs >1 candidate; diag explains divergence', () => {
+check('#16 unscoped: format-only assistant changes keep the session; veto needs >1 candidate; diag explains divergence', () => {
     const base = [{ role: 'system', content: 'S' }, { role: 'user', content: 'hi' }];
-    // single candidate + reformatted assistant text -> still continues (relaxed)
+    // single candidate + format-only change (markdown, re-wrapping) -> still continues, nothing was edited
     const one = new SessionStore();
-    mkPlanCommit(one, { messages: base, chatId: 'X', responseId: 'r1', assistant: 'Hello' }).commit();
-    const reformatted = [...base, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'next' }];
+    mkPlanCommit(one, { messages: base, chatId: 'X', responseId: 'r1', assistant: 'Hello world' }).commit();
+    const reformatted = [...base, { role: 'assistant', content: '**Hello**\n  world\n' }, { role: 'user', content: 'next' }];
     const p1 = one.plan({ messages: reformatted, clientKey: 'ck' });
     assert.equal(p1.kind, 'continue');
     assert.equal(p1.reason, 'history_match');
-    assert.equal(p1.relaxed, true);
+    assert.equal(p1.relaxed, false);
 
     // two candidates sharing the prefix: the matching assistant text wins, a non-matching one is vetoed
     const two = new SessionStore();
@@ -570,6 +571,244 @@ check('SPLIT_HISTORY_USER_MESSAGE is forced off when USE_RESPONSE_ID_PARENT=true
     assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'true', SPLIT_HISTORY_USER_MESSAGE: '1' }), { useResp: true, split: false, overridden: true });
     assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'false', SPLIT_HISTORY_USER_MESSAGE: '1' }), { useResp: false, split: true, overridden: false });
     assert.deepEqual(readFlag({ USE_RESPONSE_ID_PARENT: 'false', SPLIT_HISTORY_USER_MESSAGE: '0' }), { useResp: false, split: false, overridden: false });
+});
+
+console.log('\nAssistant text in the delta (Stop, then continue):');
+
+const STOP_HEAD = [{ role: 'system', content: 'Sys' }, { role: 'user', content: 'Stop q1' }];
+function stopStore() {
+    const store = new SessionStore();
+    const p1 = store.plan({ messages: STOP_HEAD, clientKey: 'c1' });
+    store.commit(p1, { chatId: 'chat-stop', responseId: 'resp-1', assistantContent: 'A1' });
+    return store;
+}
+const STOP_MSGS = [...STOP_HEAD,
+    { role: 'assistant', content: 'A1' },
+    { role: 'user', content: 'q2' },
+    { role: 'assistant', content: 'half written' },
+    { role: 'user', content: 'q3' }];
+
+check('a kept half reply after Stop continues the same chat from the last recorded responseId', () => {
+    const p = stopStore().plan({ messages: STOP_MSGS, clientKey: 'c1' });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.reason, 'history_match_assistant_delta');
+    assert.equal(p.chatId, 'chat-stop');
+    assert.equal(p.parentId, 'resp-1');
+    assert.equal(p.baseN, 3);
+});
+check('allowAssistantDelta:false keeps the legacy bad_delta -> new chat', () => {
+    const p = stopStore().plan({ messages: STOP_MSGS, clientKey: 'c1', allowAssistantDelta: false });
+    assert.equal(p.kind, 'new');
+    assert.equal(p.reason, 'bad_delta');
+});
+check('an empty assistant message (Stop before any text) continues and renders as the plain delta', () => {
+    const msgs = [...STOP_HEAD, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' },
+        { role: 'assistant', content: '' }, { role: 'user', content: 'q3' }];
+    const p = stopStore().plan({ messages: msgs, clientKey: 'c1' });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.parentId, 'resp-1');
+    assert.equal(buildContinuationDeltaPrompt(msgs, p.baseN).messageContent, 'q2\n\nq3');
+});
+check('tool traffic or a trailing assistant message in the delta still falls back to a new chat', () => {
+    const withToolCall = [...STOP_HEAD, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+        { role: 'user', content: 'q3' }];
+    assert.equal(stopStore().plan({ messages: withToolCall, clientKey: 'c1' }).reason, 'bad_delta');
+    const withToolResult = [...STOP_HEAD, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' },
+        { role: 'assistant', content: 'half' }, { role: 'tool', tool_call_id: 'c9', content: 'x' }, { role: 'user', content: 'q3' }];
+    assert.equal(stopStore().plan({ messages: withToolResult, clientKey: 'c1' }).reason, 'bad_delta');
+    const endsOnAssistant = [...STOP_HEAD, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' }, { role: 'assistant', content: 'half' }];
+    assert.equal(stopStore().plan({ messages: endsOnAssistant, clientKey: 'c1' }).kind, 'new');
+});
+check('the delta prompt is a labelled transcript only when assistant text is present', () => {
+    const labelled = buildContinuationDeltaPrompt(STOP_MSGS, 3).messageContent;
+    assert.ok(labelled.startsWith('[Turns since your last recorded reply'));
+    const a = labelled.indexOf('User: q2');
+    const b = labelled.indexOf('Assistant: half written');
+    const c = labelled.indexOf('User: q3');
+    assert.ok(a > 0 && b > a && c > b, labelled);
+    const plain = [...STOP_HEAD, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' }];
+    assert.equal(buildContinuationDeltaPrompt(plain, 3).messageContent, 'q2');
+});
+check('commit after the assistant-delta turn advances the session (next turn is an ordinary continue)', () => {
+    const store = stopStore();
+    const p = store.plan({ messages: STOP_MSGS, clientKey: 'c1' });
+    store.beginTurn(p);
+    store.commit(p, { chatId: p.chatId, responseId: 'resp-2', assistantContent: 'A3' });
+    const next = store.plan({ messages: [...STOP_MSGS, { role: 'assistant', content: 'A3' }, { role: 'user', content: 'q4' }], clientKey: 'c1' });
+    assert.equal(next.kind, 'continue');
+    assert.equal(next.reason, 'history_match');
+    assert.equal(next.parentId, 'resp-2');
+});
+
+console.log('\nEdited assistant text must reach Qwen (stale parentId guard):');
+
+const EDIT_HEAD = [{ role: 'system', content: 'S' }, { role: 'user', content: 'how do we ship?' }];
+function editStore(planOpts = {}) {
+    const store = new SessionStore();
+    const p1 = store.plan({ messages: EDIT_HEAD, clientKey: 'ck', ...planOpts });
+    store.commit(p1, { chatId: 'chat-edit', responseId: 'R1', assistantContent: 'Deploy to PRODUCTION' });
+    return store;
+}
+const EDITED = [...EDIT_HEAD, { role: 'assistant', content: 'Deploy to STAGING only' }, { role: 'user', content: 'ok, run it' }];
+
+check('looseText ignores markdown/whitespace but not wording', () => {
+    assert.equal(looseText('**Deploy**  to\n`PRODUCTION`'), looseText('Deploy to PRODUCTION'));
+    assert.equal(looseText('- one\n- two'), looseText('one two'));
+    assert.notEqual(looseText('Deploy to PRODUCTION'), looseText('Deploy to STAGING only'));
+    assert.notEqual(looseText('do NOT delete'), looseText('do delete'));
+    assert.equal(fpMessage({ role: 'assistant', content: 'a  **b**' }), fpMessage({ role: 'assistant', content: 'a b' }));
+    assert.equal(fpMessage({ role: 'user', content: 'a' }), '');
+    // fenced code is compared exactly (indentation is meaning), the prose around it is not
+    const fence = (indent) => `Use:\n\`\`\`py\nif ok:\n${indent}run()\n\`\`\`\nDone.`;
+    assert.notEqual(looseText(fence('    ')), looseText(fence('        ')));
+    assert.equal(looseText('**Use:**\n```py\nif ok:\n    run()\n```\nDone.'), looseText(fence('    ')));
+    // a fence inside a wider fence is content; ~~~ fences count too
+    const nested = (indent) => `\`\`\`\`md\n\`\`\`py\nif ok:\n${indent}run()\n\`\`\`\n\`\`\`\``;
+    assert.notEqual(looseText(nested('    ')), looseText(nested('        ')));
+    const tilde = (indent) => `~~~py\nif ok:\n${indent}run()\n~~~`;
+    assert.notEqual(looseText(tilde('    ')), looseText(tilde('        ')));
+    assert.equal(looseText('x\n```\nunclosed  \n  keep'), looseText('x\n```\nunclosed\nkeep'));   // unclosed fence = prose
+    // an empty reply still has a fingerprint ('' is reserved for "none": tool-call turns); blank == empty
+    assert.notEqual(fpMessage({ role: 'assistant', content: '' }), '');
+    assert.equal(fpMessage({ role: 'assistant', content: ' \n **  ' }), fpMessage({ role: 'assistant', content: '' }));
+    assert.equal(fpMessage({ role: 'assistant', content: '', tool_calls: [{ id: 'c1', function: { name: 'read' } }] }), '');
+});
+check('a reply committed empty is not silently continued once the client shows text for it', () => {
+    const store = new SessionStore();
+    const p1 = store.plan({ messages: EDIT_HEAD, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-empty', responseId: 'R1', assistantContent: '' });
+    const withText = [...EDIT_HEAD, { role: 'assistant', content: 'the full answer' }, { role: 'user', content: 'next' }];
+    const edited = store.plan({ messages: withText, clientKey: 'ck' });
+    assert.equal(edited.kind, 'new');
+    assert.ok(edited.reason.startsWith('assistant_edited@'), edited.reason);
+    const stillEmpty = [...EDIT_HEAD, { role: 'assistant', content: '' }, { role: 'user', content: 'next' }];
+    assert.equal(store.plan({ messages: stillEmpty, clientKey: 'ck' }).kind, 'continue');
+});
+check('edited assistant text (single unscoped candidate) rebuilds the context instead of reusing the old parentId', () => {
+    const p = editStore().plan({ messages: EDITED, clientKey: 'ck' });
+    assert.equal(p.kind, 'new');
+    assert.ok(p.reason.startsWith('assistant_edited@2/'), p.reason);
+    assert.equal(p.chatId, null);
+    assert.equal(p.parentId, null);
+    assert.equal(p.diag.assistantEditedAt, 2);
+});
+check('the same edit is caught on the conversation_id path and on the explicit chat id path', () => {
+    const viaConv = editStore({ convId: 'conv-1' }).plan({ messages: EDITED, clientKey: 'ck', convId: 'conv-1' });
+    assert.equal(viaConv.kind, 'new');
+    assert.ok(viaConv.reason.startsWith('assistant_edited@'), viaConv.reason);
+    const viaChat = editStore().plan({ messages: EDITED, clientKey: 'ck', explicitChatId: 'chat-edit' });
+    assert.equal(viaChat.kind, 'new');
+    const viaChatAndParent = editStore().plan({ messages: EDITED, clientKey: 'ck', explicitChatId: 'chat-edit', explicitParentId: 'R1' });
+    assert.equal(viaChatAndParent.kind, 'new');
+    assert.equal(viaChatAndParent.reason, 'assistant_edited');
+});
+check('an unchanged or format-only assistant message still continues, with the old parentId', () => {
+    const same = [...EDIT_HEAD, { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'ok, run it' }];
+    const p = editStore().plan({ messages: same, clientKey: 'ck' });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.parentId, 'R1');
+    const md = [...EDIT_HEAD, { role: 'assistant', content: '**Deploy** to `PRODUCTION`\n' }, { role: 'user', content: 'ok, run it' }];
+    assert.equal(editStore().plan({ messages: md, clientKey: 'ck' }).kind, 'continue');
+});
+check('verifyAssistantText:false restores the legacy behaviour (edit ignored)', () => {
+    const p = editStore().plan({ messages: EDITED, clientKey: 'ck', verifyAssistantText: false });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.parentId, 'R1');
+    assert.equal(p.relaxed, true);
+});
+check('an edit deep in the history forks from the last checkpoint before it, resending the corrected text', () => {
+    const store = new SessionStore();
+    const m1 = [{ role: 'system', content: 'S' }, { role: 'user', content: 'u1' }];
+    const p1 = store.plan({ messages: m1, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-deep', responseId: 'R1', assistantContent: 'A1' });
+    const m2 = [...m1, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'u2' }];
+    const p2 = store.plan({ messages: m2, clientKey: 'ck' });
+    store.beginTurn(p2);
+    store.commit(p2, { chatId: p2.chatId, responseId: 'R2', assistantContent: 'A2 original' });
+    const m3 = [...m2, { role: 'assistant', content: 'A2 original' }, { role: 'user', content: 'u3' }];
+    const p3 = store.plan({ messages: m3, clientKey: 'ck' });
+    store.beginTurn(p3);
+    store.commit(p3, { chatId: p3.chatId, responseId: 'R3', assistantContent: 'A3' });
+    const edited = [...m2, { role: 'assistant', content: 'A2 CORRECTED' }, { role: 'user', content: 'u3' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'u4' }];
+    const p = store.plan({ messages: edited, clientKey: 'ck' });
+    assert.equal(p.kind, 'fork');
+    assert.ok(p.reason.startsWith('assistant_edited@4/'), p.reason);
+    assert.equal(p.parentId, 'R1');
+    assert.equal(p.baseN, 3);
+    const prompt = buildContinuationDeltaPrompt(edited, p.baseN).messageContent;
+    assert.ok(prompt.includes('Assistant: A2 CORRECTED') && !prompt.includes('A2 original'), prompt);
+    const noDelta = store.plan({ messages: edited, clientKey: 'ck', allowAssistantDelta: false });
+    assert.equal(noDelta.kind, 'new');
+});
+check('explicit chat + parent id (known session): the user message before a kept half reply is not dropped', () => {
+    const p = stopStore().plan({ messages: STOP_MSGS, clientKey: 'c1', explicitChatId: 'chat-stop', explicitParentId: 'resp-1' });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.reason, 'explicit_parent_match');
+    assert.equal(p.baseN, 3);
+    const prompt = buildContinuationDeltaPrompt(STOP_MSGS, p.baseN).messageContent;
+    assert.ok(prompt.includes('User: q2') && prompt.includes('Assistant: half written') && prompt.includes('User: q3'), prompt);
+    const chatOnly = stopStore().plan({ messages: STOP_MSGS, clientKey: 'c1', explicitChatId: 'chat-stop' });
+    assert.equal(chatOnly.kind, 'continue');
+    assert.equal(chatOnly.reason, 'explicit_chat_session_match');
+    assert.equal(chatOnly.baseN, 3);
+});
+check('explicit ids + a re-sent history edited before the last assistant is rebuilt, not trusted tail-only', () => {
+    const idsOf = { explicitChatId: 'chat-edit', explicitParentId: 'R1' };
+    const both = [EDIT_HEAD[0], { role: 'user', content: 'how do we ship? (edited)' },
+        { role: 'assistant', content: 'Deploy to STAGING only' }, { role: 'user', content: 'Use the target above.' }];
+    const p = editStore().plan({ messages: both, clientKey: 'ck', ...idsOf });
+    assert.equal(p.kind, 'new');
+    assert.equal(p.reason, 'explicit_history_diverged');
+    assert.equal(p.parentId, null);
+    assert.equal(p.diag.lcp, 1);
+    assert.equal(p.diag.recorded, 3);
+    const userOnly = [EDIT_HEAD[0], { role: 'user', content: 'how do we ship? (edited)' },
+        { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'Use the target above.' }];
+    assert.equal(editStore().plan({ messages: userOnly, clientKey: 'ck', ...idsOf }).kind, 'new');
+    const off = editStore().plan({ messages: both, clientKey: 'ck', ...idsOf, verifyAssistantText: false });
+    assert.equal(off.kind, 'continue');
+    assert.equal(off.reason, 'explicit_parent_id');
+});
+check('explicit ids: a client that only sends new messages, or branches from an earlier parent, keeps the trusted fallback', () => {
+    const idsOf = { explicitChatId: 'chat-edit', explicitParentId: 'R1' };
+    for (const tail of [[{ role: 'user', content: 'Use the target above.' }], [EDIT_HEAD[0], { role: 'user', content: 'Use the target above.' }]]) {
+        const p = editStore().plan({ messages: tail, clientKey: 'ck', ...idsOf });
+        assert.equal(p.kind, 'continue');
+        assert.equal(p.reason, 'explicit_parent_id');
+        assert.equal(p.parentId, 'R1');
+    }
+    const store = editStore();
+    const m2 = [...EDIT_HEAD, { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'and then?' }];
+    const p2 = store.plan({ messages: m2, clientKey: 'ck' });
+    store.beginTurn(p2);
+    store.commit(p2, { chatId: 'chat-edit', responseId: 'R2', assistantContent: 'Then verify' });
+    const branch = [...EDIT_HEAD, { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'and then? (different)' }];
+    const pb = store.plan({ messages: branch, clientKey: 'ck', ...idsOf });
+    assert.notEqual(pb.kind, 'new');
+    assert.equal(pb.parentId, 'R1');
+});
+check('SESSION_ASSISTANT_DELTA / SESSION_VERIFY_ASSISTANT_TEXT default to true and honour false; routes.js passes both to plan()', () => {
+    const configUrl = new URL('../../src/config.js', import.meta.url).href;
+    const read = (name, value) => {
+        const env = { ...process.env };
+        if (value === undefined) delete env[name];
+        else env[name] = value;
+        return JSON.parse(execFileSync(
+            process.execPath,
+            ['--input-type=module', '-e', `import * as cfg from ${JSON.stringify(configUrl)}; console.log(JSON.stringify(cfg[${JSON.stringify(name)}]))`],
+            { env, encoding: 'utf8' }
+        ).trim());
+    };
+    for (const name of ['SESSION_ASSISTANT_DELTA', 'SESSION_VERIFY_ASSISTANT_TEXT']) {
+        assert.equal(read(name, undefined), true, name);
+        assert.equal(read(name, 'false'), false, name);
+        assert.equal(read(name, '1'), true, name);
+    }
+    const routes = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
+    assert.ok(routes.includes('allowAssistantDelta: SESSION_ASSISTANT_DELTA'));
+    assert.ok(routes.includes('verifyAssistantText: SESSION_VERIFY_ASSISTANT_TEXT'));
 });
 
 console.log(`\nchecks: ${checks}`);

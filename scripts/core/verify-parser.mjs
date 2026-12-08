@@ -2,7 +2,13 @@
 // Qwen response. No network calls.
 import fs from 'node:fs';
 
-const captured = JSON.parse(fs.readFileSync('session/ui-full-capture.json', 'utf8'))
+const CAPTURE_PATH = 'session/ui-full-capture.json';
+if (!fs.existsSync(CAPTURE_PATH)) {
+    // session/ is gitignored, so a clean checkout has no capture. That is not a parser failure.
+    console.log(`SKIP: ${CAPTURE_PATH} not found (create it with scripts/core/capture-ui-full.mjs against a logged-in Chrome)`);
+    process.exit(0);
+}
+const captured = JSON.parse(fs.readFileSync(CAPTURE_PATH, 'utf8'))
     .find(r => r.url.includes('chat/completions'));
 if (!captured) throw new Error('No captured completions response');
 
@@ -30,6 +36,12 @@ for (const line of String(captured.responseBody).split(/\r?\n/)) {
     }
 }
 
-console.log('EXPECTED: hello again UI answer');
+const EXPECTED = 'hello again UI answer';
+console.log('EXPECTED:', EXPECTED);
 console.log('GOT     :', JSON.stringify(fullContent));
-console.log(fullContent.length > 0 ? 'PASS' : 'FAIL');
+// The capture is whatever was typed into the UI when it was recorded, so a different answer is only a warning;
+// an answer that parses to nothing is the regression this script exists to catch and must fail the run.
+if (fullContent.trim() !== EXPECTED) console.log('WARN: parsed text differs from EXPECTED (capture recorded with another prompt?)');
+const parsedOk = fullContent.trim().length > 0;   // Qwen's finishing frame is {"content":" "}: blank is not an answer
+console.log(parsedOk ? 'PASS' : 'FAIL');
+process.exit(parsedOk ? 0 : 1);

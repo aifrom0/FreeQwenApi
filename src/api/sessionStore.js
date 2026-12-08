@@ -185,6 +185,62 @@ export function hashMessages(messages, options = {}) {
 }
 
 /**
+ * Split text into fenced code blocks and the prose around them. CommonMark-style: a fence opens with 3+ backticks
+ * or tildes (a backtick fence's info string has no backtick), closes on a line of the same character with at
+ * least as many and nothing else, and everything in between is content, so an inner fence of a wider outer fence
+ * stays content. An unclosed fence (cut-off reply) is prose.
+ */
+const LOOSE_FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+function splitFences(text) {
+    const parts = [];
+    let prose = [];
+    let open = null;
+    for (const line of text.split('\n')) {
+        const m = LOOSE_FENCE_LINE.exec(line);
+        if (open) {
+            open.lines.push(line);
+            if (m && m[1][0] === open.char && m[1].length >= open.ticks && m[2].trim() === '') {
+                parts.push({ fenced: true, text: open.lines.join('\n') });
+                open = null;
+            }
+        } else if (m && !(m[1][0] === '`' && m[2].includes('`'))) {
+            if (prose.length) {
+                parts.push({ fenced: false, text: prose.join('\n') });
+                prose = [];
+            }
+            open = { char: m[1][0], ticks: m[1].length, lines: [line] };
+        } else {
+            prose.push(line);
+        }
+    }
+    if (open) prose = prose.concat(open.lines);
+    if (prose.length) parts.push({ fenced: false, text: prose.join('\n') });
+    return parts;
+}
+
+/**
+ * Format-insensitive form of assistant text: Unicode NFKC, zero-width characters, markdown syntax
+ * (emphasis, code ticks, headings, quotes, tables, bullets) and all whitespace removed. Words, digits and
+ * the remaining punctuation stay, so "Deploy to PRODUCTION" vs "Deploy to STAGING only" differ while
+ * "**Done**" vs "Done" or a re-wrapped paragraph do not. Fenced code blocks keep their exact text (only
+ * trailing blanks are trimmed): indentation is meaning in Python/YAML/Makefiles.
+ */
+export function looseText(s) {
+    const text = String(s || '')
+        .normalize('NFKC')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .replace(/\r\n?/g, '\n');
+    return splitFences(text)
+        .map(part => (part.fenced
+            ? part.text.replace(/[ \t]+$/gm, '')
+            : part.text
+                .replace(/^[ \t]*[-*+\u2022][ \t]+/gm, '')
+                .replace(/[*_~`#>|\\]/g, '')
+                .replace(/\s+/g, '')))
+        .join('\u0001');
+}
+
+/**
  * Content fingerprint for plain-text assistant replies (used to tell conversations
  * apart when matching unscoped sessions without a conversation_id).
  */
@@ -192,7 +248,9 @@ export function fpMessage(m) {
     if (m && typeof m === 'object' && normalizeRole(m) === 'assistant'
         && (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0)
         && !m.function_call) {
-        return canonMessage(m, { strictAssistant: true });
+        // An empty reply keeps a fingerprint: '' means "none" (assistant turns with tool_calls), and a reply that
+        // was committed empty but now shows text must be seen as an edit, not silently continued.
+        return sha1Hex(['a', 't', 'fp', looseText(stringifyContent(m.content))]);
     }
     return '';
 }
@@ -221,11 +279,45 @@ export function commonPrefix(a = [], b = []) {
     return n;
 }
 
-function isValidDelta(delta) {
+function isPlainAssistantText(m) {
+    return normalizeRole(m) === 'assistant'
+        && (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0)
+        && !m.function_call;
+}
+
+/**
+ * A delta is what the client sent after the last turn the session recorded.
+ * Default: user/tool messages only, ending on user/tool/function.
+ * allowAssistantText: also accept PLAIN assistant text between user messages (a reply the client kept
+ * although the session never recorded it, e.g. after Stop, or the history after an edited assistant message).
+ * It must still end on a user message and carry no tool traffic: tool_calls / tool results in such a delta
+ * cannot be replayed faithfully as text.
+ */
+function isValidDelta(delta, { allowAssistantText = false } = {}) {
     if (!Array.isArray(delta) || delta.length === 0) return false;
     const tail = normalizeRole(delta[delta.length - 1]);
     if (tail !== 'user' && tail !== 'tool' && tail !== 'function') return false;
-    return !delta.some(m => normalizeRole(m) === 'assistant');
+    if (!delta.some(m => normalizeRole(m) === 'assistant')) return true;
+    if (!allowAssistantText || tail !== 'user') return false;
+    return delta.every(m => {
+        const r = normalizeRole(m);
+        if (r === 'tool' || r === 'function') return false;
+        return r !== 'assistant' || isPlainAssistantText(m);
+    });
+}
+
+/**
+ * First index < n where both fingerprints exist and differ = an assistant message whose TEXT changed
+ * (the history hash ignores assistant text on purpose). -1 when nothing changed.
+ */
+function fpMismatchAt(fps, cached, n) {
+    const have = Array.isArray(cached) ? cached : [];
+    for (let i = 0; i < n; i++) {
+        if (!fps[i]) continue;
+        const was = i < have.length ? have[i] : '';
+        if (was && was !== fps[i]) return i;
+    }
+    return -1;
 }
 
 function hasPriorHistoryTurns(messages) {
@@ -513,6 +605,8 @@ export class SessionStore {
         enabled = true,
         allowFork = true,
         allowUnscoped = true,
+        allowAssistantDelta = true,
+        verifyAssistantText = true,
         model = '',
         now = Date.now()
     } = {}) {
@@ -568,12 +662,16 @@ export class SessionStore {
             }
         }
 
+        const deltaOpts = { allowAssistantText: Boolean(allowAssistantDelta) };
+
         // 2) Both chatId and responseId/parentId are known explicitly.
         if (resolvedChatId && resolvedParentId) {
             const matched = this._findByChatId(resolvedChatId, { ctx, now });
             if (matched) {
-                const lcp = commonPrefix(hashes, matched.hashes);
-                if (matched.responseId === resolvedParentId && lcp === matched.hashes.length && messages.length > lcp && isValidDelta(messages.slice(lcp))) {
+                let lcp = commonPrefix(hashes, matched.hashes);
+                const editedAt = verifyAssistantText ? fpMismatchAt(fps, matched.fps, lcp) : -1;
+                if (editedAt >= 0) lcp = editedAt;
+                if (matched.responseId === resolvedParentId && lcp === matched.hashes.length && messages.length > lcp && isValidDelta(messages.slice(lcp), deltaOpts)) {
                     return {
                         kind: 'continue',
                         reason: 'explicit_parent_match',
@@ -594,7 +692,7 @@ export class SessionStore {
                 if (allowFork) {
                     for (let i = matched.checkpoints.length - 1; i >= 0; i--) {
                         const ck = matched.checkpoints[i];
-                        if (ck.parent === resolvedParentId && ck.n >= 1 && ck.n <= lcp && isValidDelta(messages.slice(ck.n))) {
+                        if (ck.parent === resolvedParentId && ck.n >= 1 && ck.n <= lcp && isValidDelta(messages.slice(ck.n), deltaOpts)) {
                             return {
                                 kind: 'fork',
                                 reason: 'explicit_parent_checkpoint',
@@ -618,6 +716,21 @@ export class SessionStore {
             // NOTE: this fallback trusts the client-supplied chatId + parentId and does NOT verify that
             // messages[0..baseN) matches what Qwen holds in that chat (there is no session to compare
             // with, e.g. after a restart). Only the tail after the last assistant message is sent.
+            if (matched && verifyAssistantText) {
+                const lcpM = commonPrefix(hashes, matched.hashes);
+                const editedM = fpMismatchAt(fps, matched.fps, lcpM);
+                const lastAsstM = findLastAssistantIndex(messages);
+                // We know this chat. The tail-only fallback below trusts the ids: right for a client that only sends new
+                // messages, wrong for one that re-sends the whole history after editing it (the chat keeps the old text).
+                // "Re-sent" = it still carries as many messages (up to its last assistant) as the chat recorded yet they
+                // do not match; a tail-only client carries fewer and stays on the fallback, so it keeps its context.
+                const resentHistory = lastAsstM + 1 >= matched.hashes.length;
+                if (editedM >= 0 || (resentHistory && lcpM < matched.hashes.length)) {
+                    return makeNew(editedM >= 0 ? 'assistant_edited' : 'explicit_history_diverged', {
+                        diag: { lcp: lcpM, recorded: matched.hashes.length, resent: lastAsstM + 1, assistantEditedAt: editedM >= 0 ? editedM : null }
+                    });
+                }
+            }
             const lastAsstIdx = findLastAssistantIndex(messages);
             const baseN = lastAsstIdx >= 0 ? lastAsstIdx + 1 : 0;
             if (isValidDelta(messages.slice(baseN))) {
@@ -645,8 +758,10 @@ export class SessionStore {
         if (resolvedChatId && !resolvedParentId) {
             const matched = this._findByChatId(resolvedChatId, { ctx, now });
             if (matched && matched.responseId) {
-                const lcp = commonPrefix(hashes, matched.hashes);
-                if (lcp === matched.hashes.length && messages.length > lcp && isValidDelta(messages.slice(lcp))) {
+                let lcp = commonPrefix(hashes, matched.hashes);
+                const editedAt = verifyAssistantText ? fpMismatchAt(fps, matched.fps, lcp) : -1;
+                if (editedAt >= 0) lcp = editedAt;
+                if (lcp === matched.hashes.length && messages.length > lcp && isValidDelta(messages.slice(lcp), deltaOpts)) {
                     return {
                         kind: 'continue',
                         reason: 'explicit_chat_session_match',
@@ -667,7 +782,7 @@ export class SessionStore {
                 if (allowFork) {
                     for (let i = matched.checkpoints.length - 1; i >= 0; i--) {
                         const ck = matched.checkpoints[i];
-                        if (ck.n >= 1 && ck.n <= lcp && ck.parent && isValidDelta(messages.slice(ck.n))) {
+                        if (ck.n >= 1 && ck.n <= lcp && ck.parent && isValidDelta(messages.slice(ck.n), deltaOpts)) {
                             return {
                                 kind: 'fork',
                                 reason: 'explicit_chat_fork',
@@ -713,13 +828,18 @@ export class SessionStore {
         }
         if (!cur.responseId) return makeNew('missing_response_id');
 
-        const lcp = commonPrefix(hashes, cur.hashes);
+        let lcp = commonPrefix(hashes, cur.hashes);
+        // The history hash ignores assistant text, so an edited assistant message does not move lcp even
+        // though Qwen still holds the OLD text. Treat the first changed assistant message as the point where
+        // the histories diverge: fork from an earlier checkpoint, or rebuild the context in a new chat.
+        const editedAt = verifyAssistantText ? fpMismatchAt(fps, cur.fps, lcp) : -1;
+        if (editedAt >= 0) lcp = editedAt;
         if (lcp === cur.hashes.length && messages.length > lcp) {
             const delta = messages.slice(lcp);
-            if (!isValidDelta(delta)) return makeNew('bad_delta');
+            if (!isValidDelta(delta, deltaOpts)) return makeNew('bad_delta');
             return {
                 kind: 'continue',
-                reason: 'history_match',
+                reason: delta.some(m => normalizeRole(m) === 'assistant') ? 'history_match_assistant_delta' : 'history_match',
                 chatId: cur.chatId,
                 parentId: cur.responseId,
                 baseN: lcp,
@@ -741,10 +861,12 @@ export class SessionStore {
                 const ck = cur.checkpoints[i];
                 if (!ck || ck.n < 1 || !ck.parent || ck.n > lcp) continue;
                 const delta = messages.slice(ck.n);
-                if (!isValidDelta(delta)) continue;
-                const why = (hashes.length === cur.hashes.length - 1 && lcp === cur.hashes.length - 1)
-                    ? 'retry_same_history'
-                    : `history_rewound@${lcp}/${cur.hashes.length}`;
+                if (!isValidDelta(delta, deltaOpts)) continue;
+                const why = editedAt >= 0
+                    ? `assistant_edited@${editedAt}/${cur.hashes.length}`
+                    : (hashes.length === cur.hashes.length - 1 && lcp === cur.hashes.length - 1)
+                        ? 'retry_same_history'
+                        : `history_rewound@${lcp}/${cur.hashes.length}`;
                 return {
                     kind: 'fork',
                     reason: why,
@@ -766,9 +888,10 @@ export class SessionStore {
 
         // Where did the client's history stop matching what Qwen holds? (a reminder injected into an
         // earlier message or a reformatted turn shows up here as an unexpectedly small lcp)
-        return makeNew(`history_diverged@${lcp}/${cur.hashes.length}`, {
+        return makeNew(editedAt >= 0 ? `assistant_edited@${editedAt}/${cur.hashes.length}` : `history_diverged@${lcp}/${cur.hashes.length}`, {
             diag: {
                 lcp,
+                assistantEditedAt: editedAt >= 0 ? editedAt : null,
                 cachedLen: cur.hashes.length,
                 incomingLen: hashes.length,
                 incomingRole: messages[lcp]?.role || null,

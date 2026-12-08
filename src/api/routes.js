@@ -7,7 +7,7 @@ import { resolveRequestedModel } from './modelMapping.js';
 import { getStsToken, uploadFileToQwen, prepareOpenAIImages, assembleSplitHistoryOutcome } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
-import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE, USE_RESPONSE_ID_PARENT, SESSION_FORK_ON_REWIND, SESSION_ALLOW_UNSCOPED } from '../config.js';
+import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE, USE_RESPONSE_ID_PARENT, SESSION_FORK_ON_REWIND, SESSION_ALLOW_UNSCOPED, SESSION_ASSISTANT_DELTA, SESSION_VERIFY_ASSISTANT_TEXT } from '../config.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -19,7 +19,7 @@ import { reasoningOptionsFromEffort } from './reasoning.js';
 import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, buildContinuationDeltaPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { sessionStore, turnChatOwnership } from './sessionStore.js';
 import { normalizeUsage } from './usage.js';
-import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup } from './resilience.js';
+import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup, stripApiVersion } from './resilience.js';
 
 // Control messages (captcha status, upstream errors) must never go into
 // `delta.content`: OpenAI clients concatenate that field into the assistant's
@@ -561,7 +561,7 @@ function authMiddleware(req, res, next) {
 
 router.use(authMiddleware);
 router.use((req, res, next) => {
-    req.url = req.url.replace(/\/v[12](?=\/|$)/g, '').replace(/\/+/g, '/');
+    req.url = stripApiVersion(req.url);
     next();
 });
 
@@ -1466,6 +1466,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     enabled: USE_RESPONSE_ID_PARENT,
                     allowFork: SESSION_FORK_ON_REWIND,
                     allowUnscoped: SESSION_ALLOW_UNSCOPED,
+                    allowAssistantDelta: SESSION_ASSISTANT_DELTA,
+                    verifyAssistantText: SESSION_VERIFY_ASSISTANT_TEXT,
                     model: planModel
                 });
                 isContinueOrFork = (sessionPlan.kind === 'continue' || sessionPlan.kind === 'fork')
@@ -1476,7 +1478,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     // unusable session (reformatted turn, injected reminder) is visible in the log.
                     logInfo(`[session] new chat reason=${sessionPlan.reason} diag=${JSON.stringify(sessionPlan.diag)}`);
                 } else if (isContinueOrFork && sessionPlan.relaxed) {
-                    logInfo(`[session] continued with a reformatted assistant turn (single candidate, fingerprint veto relaxed) chat=${String(sessionPlan.chatId).slice(0, 8)}`);
+                    logInfo(`[session] continued despite a changed assistant turn (legacy SESSION_VERIFY_ASSISTANT_TEXT=false, single candidate) chat=${String(sessionPlan.chatId).slice(0, 8)}`);
                 }
                 if (isContinueOrFork) {
                     effectiveChatId = sessionPlan.chatId;

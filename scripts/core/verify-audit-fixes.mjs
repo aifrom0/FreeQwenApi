@@ -4,10 +4,16 @@
 import './isolate-test-logs.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { normalizeUsage } from '../../src/api/usage.js';
 import { resolveRequestedModel } from '../../src/api/modelMapping.js';
 import { CHAT_MEDIA_MODEL, SSE_COMPLETION_GRACE_MS } from '../../src/config.js';
 import { executeApiRequestWithNodeStreaming, resolveFreshChatInput, buildPayloadV2 } from '../../src/api/chat.js';
+import { createChatV2 } from '../../src/api/chat.js';
+import { hasSseProgress } from '../../src/api/resilience.js';
 import { createSsePhaseState, applySseChoicePhase } from '../../src/api/reasoning.js';
 import { finalizeParsedToolCalls, toolNames, toolRequiredParams } from '../../src/api/toolCalls.js';
 import { attachmentSourceToBuffer, prepareOpenAIImages } from '../../src/api/fileUpload.js';
@@ -1057,7 +1063,134 @@ check('chat.js & routes.js wire 2-message split safely for new/stateless chats o
     assert.ok(routesSrc.includes("toolFormat: 'text'"));
 });
 
-const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4 + 3; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation, split-history payload + wiring
+console.log('Idle deadline moves only on real SSE data (keep-alive pings must not hold a stalled stream open):');
+function timedSseFetch(steps, { closeAtEnd = true } = {}) {
+    const encoder = new TextEncoder();
+    return async (_url, init) => new Response(new ReadableStream({
+        start(controller) {
+            const timers = [];
+            let at = 0;
+            for (const [gap, text] of steps) {
+                at += gap;
+                timers.push(setTimeout(() => { try { controller.enqueue(encoder.encode(text)); } catch { /* closed */ } }, at));
+            }
+            if (closeAtEnd) timers.push(setTimeout(() => { try { controller.close(); } catch { /* closed */ } }, at + 5));
+            init?.signal?.addEventListener('abort', () => {
+                timers.forEach(clearTimeout);
+                try { controller.error(new DOMException('aborted', 'AbortError')); } catch { /* closed */ }
+            }, { once: true });
+        }
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+async function runTimedSse(steps, idleTimeoutMs, opts) {
+    const savedFetch = globalThis.fetch;
+    const started = Date.now();
+    try {
+        globalThis.fetch = timedSseFetch(steps, opts);
+        const res = await executeApiRequestWithNodeStreaming(
+            'https://example.invalid/api/v2/chat/completions',
+            { stream: true, model: 'qwen3.7-plus' },
+            'test-token',
+            () => {},
+            null,
+            { idleTimeoutMs }
+        );
+        return { res, elapsed: Date.now() - started };
+    } finally {
+        globalThis.fetch = savedFetch;
+    }
+}
+const IDLE_FIRST = 'data: {"response.created":{"chat_id":"c","response_id":"r"}}\n\n';
+const IDLE_FRAME = (text) => `data: {"choices":[{"delta":{"content":${JSON.stringify(text)},"phase":"answer"}}]}\n\n`;
+const IDLE_DONE = 'data: {"choices":[{"delta":{"content":"","status":"finished","phase":"answer"}}]}\n\n';
+{
+    const pings = Array.from({ length: 40 }, () => [10, ': ping\n\n']);
+    const { res, elapsed } = await runTimedSse([[0, IDLE_FIRST], ...pings], 80);
+    check('a stream that only sends `: ping` after the first frame times out at the idle deadline', () => {
+        assert.equal(res.success, false);
+        assert.match(String(res.error), /no data from Qwen for 80ms/);
+        assert.ok(elapsed < 350, `took ${elapsed}ms: pings kept the deadline alive`);
+    });
+}
+{
+    const steps = [[0, IDLE_FIRST], [30, IDLE_FRAME('a')], [10, ': ping\n\n'], [30, IDLE_FRAME('b')], [10, '\n'], [30, IDLE_FRAME('c')], [30, IDLE_DONE]];
+    const { res } = await runTimedSse(steps, 80);
+    check('real data frames keep re-arming the deadline across a stream longer than it', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'abc');
+    });
+}
+{
+    // gaps are measured between chunks that carry data: a lone '\n' terminator does not count, so keep it close
+    const steps = [[0, IDLE_FIRST], [40, 'data: {"choices":[{"delta":{"content":"he'], [40, 'llo","phase":"answer"}}]}\n'], [5, '\n'], [40, IDLE_DONE]];
+    const { res } = await runTimedSse(steps, 120);
+    check('the tail of a data line split across chunks counts as progress', () => {
+        assert.equal(res.success, true);
+        assert.equal(res.data.choices[0].message.content, 'hello');
+    });
+}
+check('hasSseProgress: pings, blank lines and stray fields are not progress; data lines (also split, also a char cut in two) are', () => {
+    assert.equal(hasSseProgress(': ping\n\n'), false);
+    assert.equal(hasSseProgress('\n\n'), false);
+    assert.equal(hasSseProgress(': pi', ''), false);
+    assert.equal(hasSseProgress('ng\n\n', ': pi'), false);
+    assert.equal(hasSseProgress('data: {"a":1}\n\n'), true);
+    assert.equal(hasSseProgress('llo"}\n', 'data: {"a":"he'), true);
+    assert.equal(hasSseProgress('event: message\n'), false);
+    assert.equal(hasSseProgress('', 'data: {"a":"'), true);
+});
+
+console.log('verify-parser exit codes:');
+check('verify-parser SKIPs without a capture, fails when the answer parses to nothing, passes on a parsed answer', () => {
+    const script = fileURLToPath(new URL('./verify-parser.mjs', import.meta.url));
+    const run = (capture) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-parser-'));
+        try {
+            if (capture !== null) {
+                fs.mkdirSync(path.join(dir, 'session'));
+                fs.writeFileSync(path.join(dir, 'session', 'ui-full-capture.json'), JSON.stringify(capture));
+            }
+            try {
+                const out = execFileSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+                return { code: 0, out };
+            } catch (e) {
+                return { code: e.status, out: `${e.stdout || ''}${e.stderr || ''}` };
+            }
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+        }
+    };
+    const frame = (o) => `data: ${JSON.stringify(o)}\n\n`;
+    const url = 'https://chat.qwen.ai/api/v2/chat/completions';
+    const good = [{ url, responseBody: frame({ choices: [{ delta: { content: 'hello again UI answer', phase: 'answer' } }] })
+        + frame({ choices: [{ delta: { content: '', status: 'finished' }, finish_reason: 'stop' }] }) }];
+    const empty = [{ url, responseBody: 'data: [DONE]\n\n' }];
+    const blank = [{ url, responseBody: frame({ choices: [{ delta: { content: ' ', status: 'finished' }, finish_reason: 'stop' }] }) }];
+    const skipped = run(null);
+    assert.equal(skipped.code, 0);
+    assert.match(skipped.out, /SKIP/);
+    const passed = run(good);
+    assert.equal(passed.code, 0, passed.out);
+    assert.match(passed.out, /PASS/);
+    const failed = run(empty);
+    assert.equal(failed.code, 1, failed.out);
+    assert.match(failed.out, /FAIL/);
+    const blankOnly = run(blank);   // only the finishing frame was parsed: a regression, not an answer
+    assert.equal(blankOnly.code, 1, blankOnly.out);
+});
+
+console.log('Stop before a create-chat attempt:');
+{
+    const startedAt = Date.now();
+    const stopped = await createChatV2('qwen3.7-plus', 'New chat', 0, 't2t', null, false, false, { signal: AbortSignal.abort() });
+    check('createChatV2 returns an abort at once for a client that already pressed Stop (no browser, no POST, no retry)', () => {
+        assert.equal(stopped.aborted, true);
+        assert.equal(stopped.error, 'Client disconnected');
+        assert.ok(Date.now() - startedAt < 500, 'it should not touch the browser or wait for a retry delay');
+    });
+}
+
+const TOTAL_NEW = 2 + 4 + 16 + 2 + 1 + 4 + 1 + 6 + 2 + 4 + 5 + 4 + 4 + 3 + 4 + 1 + 1; // usage, models, EOF+multiphase+grace+rearm+silence+gap-limit+usage+abort-flag, R3, R3b, R9, R4, P4-mirror, sse-phase-mirror, P4-429-msg, P4-json, G1-media, fresh-chat-system+log-isolation, split-history payload + wiring
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL_NEW ? 'PASS' : `FAIL (expected ${TOTAL_NEW}, got ${checks})`);
 process.exit(checks === TOTAL_NEW ? 0 : 1);

@@ -31,7 +31,7 @@ import {
     isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText,
     isWafRejectionResponse, shouldRetryWafRejection, isCaptchaVisibleBox,
     isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch,
-    isStaleChatOrParentError, isWeakStaleChatSignal
+    isStaleChatOrParentError, isWeakStaleChatSignal, hasSseProgress
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
 import { resolveRequestedModel } from './modelMapping.js';
@@ -316,6 +316,18 @@ async function waitForCaptchaClear(page, timeoutMs = CAPTCHA_WAIT_TIMEOUT_MS, ab
     }
     logWarn(`Captcha still present after ${Math.round(timeoutMs / 1000)}s`);
     return false;
+}
+
+// Captcha wait while creating a chat: same contract as the preflight wait in sendMessage. Stream clients get the
+// notice chunk, Stop ends the wait (the tab goes back to the pool), and the wait length follows the caller.
+async function waitForCreateChatCaptcha(page, options = {}) {
+    if (typeof options.captchaNotify === 'function') {
+        try { options.captchaNotify(CAPTCHA_NOTICE); } catch { /* client already gone */ }
+    }
+    const waitMs = Number.isFinite(options.captchaWaitMs) && options.captchaWaitMs > 0
+        ? options.captchaWaitMs
+        : CAPTCHA_WAIT_TIMEOUT_MS;
+    return waitForCaptchaClear(page, waitMs, options.signal || null);
 }
 
 // --- Page helpers ----------------------------------------------------------
@@ -1003,6 +1015,10 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
     const completionGraceMs = Number.isFinite(options.completionGraceMs) && options.completionGraceMs > 0
         ? options.completionGraceMs
         : SSE_COMPLETION_GRACE_MS;
+    // `idleTimeoutMs` lets tests (and callers) use a shorter deadline than NODE_STREAM_TIMEOUT_MS.
+    const idleTimeoutMs = Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+        ? options.idleTimeoutMs
+        : NODE_STREAM_TIMEOUT_MS;
     // Idle timeout + post-completion grace + client-disconnect share one controller.
     const controller = new AbortController();
     let idleTimer = null;
@@ -1014,7 +1030,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
         idleTimer = setTimeout(() => {
             idleTimedOut = true;
             controller.abort();
-        }, NODE_STREAM_TIMEOUT_MS);
+        }, idleTimeoutMs);
     };
     const syncGraceTimer = (sawCompletion) => {
         if (sawCompletion) {
@@ -1199,10 +1215,13 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
             while (!phaseState.finished) {
                 const { done, value } = await reader.read();
                 if (done) break;
-                // Keep-alive `: ping` comments after completion must not re-arm 180s.
-                if (!phaseState.sawCompletion) armIdleTimer();
+                const chunkText = decoder.decode(value, { stream: true });
+                // Only real SSE data moves the idle deadline, before AND after completion. A stalled generation
+                // that keeps sending `: ping` must still time out and be retried instead of hanging the client.
+                const madeProgress = hasSseProgress(chunkText, buffer);
+                if (!phaseState.sawCompletion && madeProgress) armIdleTimer();
 
-                buffer += decoder.decode(value, { stream: true });
+                buffer += chunkText;
                 const lines = buffer.split('\n');
                 buffer = lines.pop() || '';
 
@@ -1222,7 +1241,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                         syncGraceTimer(true);
                     } else {
                         syncGraceTimer(false);
-                        armIdleTimer();
+                        if (madeProgress) armIdleTimer();
                     }
                 }
             }
@@ -1288,7 +1307,7 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
     } catch (error) {
         const text = error?.toString ? error.toString() : String(error);
         const nodeTimeout = idleTimedOut || error?.name === 'TimeoutError' || /aborted due to timeout|operation timed out/i.test(text);
-        const message = idleTimedOut ? `TimeoutError: no data from Qwen for ${NODE_STREAM_TIMEOUT_MS}ms` : text;
+        const message = idleTimedOut ? `TimeoutError: no data from Qwen for ${idleTimeoutMs}ms` : text;
         // Preserve this flag: retrying after partial SSE output would duplicate
         // already-delivered text in the client.
         // Fix (R9): propagate hasStreamedReasoning from the catch path so the
@@ -2274,8 +2293,14 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
 
     let chatAuthRetried = false;
     if (!chatId) {
-        const newChatResult = await createChatV2(model, 'New chat', 0, chatType, tokenObj);
+        const newChatResult = await createChatV2(model, 'New chat', 0, chatType, tokenObj, false, false, {
+            signal: options.signal,
+            // out-of-band notice only: onChunk writes into delta.content and would glue the notice to the answer
+            captchaNotify: typeof options.onCaptcha === 'function' ? options.onCaptcha : null,
+            captchaWaitMs: captchaWaitMs(options)
+        });
         if (newChatResult.error) {
+            if (newChatResult.aborted) return { error: 'Client disconnected', aborted: true, chatId };
             return {
                 error: newChatResult.captcha ? newChatResult.error : 'Failed to create chat: ' + newChatResult.error,
                 status: newChatResult.status,
@@ -2700,7 +2725,9 @@ async function refreshTokenAfter401(browserContext, failedToken, tokenObj) {
 
 // --- createChatV2 ----------------------------------------------------------
 
-export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', retryCount = 0, chatType = 't2t', tokenObj = null, skipPageTokenSync = false, authRetried = false) {
+export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', retryCount = 0, chatType = 't2t', tokenObj = null, skipPageTokenSync = false, authRetried = false, options = {}) {
+    // Stop before (or between) attempts: never start another POST /chats/new for a client that is gone.
+    if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true };
     await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized' };
@@ -2733,9 +2760,15 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         const requestToken = authToken;
 
         const payload = { title, models: [model], chat_mode: 'normal', chat_type: chatType, timestamp: Date.now() };
-        const requestBody = { apiUrl: CREATE_CHAT_URL, payload, token: requestToken, headers: loadBaxiaHeaders() || null };
+        // Lets a client Stop reach the POST running inside the tab (forwardAbortToBrowserFetch), like the completion fetch.
+        const abortId = `create-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const requestBody = { apiUrl: CREATE_CHAT_URL, payload, token: requestToken, headers: loadBaxiaHeaders() || null, abortId };
+        const disposeAbortFetch = forwardAbortToBrowserFetch(page, abortId, options.signal);
 
         const result = await page.evaluate(async (data) => {
+            const abortCtl = new AbortController();
+            window.__proxyAborts = window.__proxyAborts || {};
+            window.__proxyAborts[data.abortId] = abortCtl;
             try {
                 const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${data.token}` };
                 if (data.headers) {
@@ -2746,7 +2779,8 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
                 const response = await fetch(data.apiUrl, {
                     method: 'POST',
                     headers,
-                    body: JSON.stringify(data.payload)
+                    body: JSON.stringify(data.payload),
+                    signal: abortCtl.signal
                 });
                 // WAF sometimes answers HTTP 200 with HTML. `response.json()`
                 // throws a SyntaxError and hides the real status/body, so read
@@ -2764,9 +2798,18 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
                     data: parsed
                 };
             } catch (error) {
-                return { success: false, error: error.toString() };
+                return { success: false, error: error.toString(), clientAborted: Boolean(abortCtl.__proxyClientAborted) };
+            } finally {
+                if (window.__proxyAborts) delete window.__proxyAborts[data.abortId];
             }
-        }, requestBody);
+        }, requestBody).finally(disposeAbortFetch);
+
+        // Stop during the POST: the in-tab fetch was cancelled (or finished anyway). A chat that was created in time is
+        // still handed back so the caller's abort path can clean it up; every failure/retry branch below is skipped.
+        if (options.signal?.aborted && !(result.success && result.data?.success)) {
+            releasePage();
+            return { error: 'Client disconnected', aborted: true };
+        }
 
         if (result.success && result.data.success) {
             logInfo(`Chat created: ${result.data.data.id}`);
@@ -2786,12 +2829,16 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             const visibleSignal = await readStableCaptchaSignal(page);
             if (visibleSignal) {
                 notifyCaptcha(visibleSignal, 'create-chat');
-                const cleared = await waitForCaptchaClear(page);
+                const cleared = await waitForCreateChatCaptcha(page, options);
+                if (options.signal?.aborted) {
+                    releasePage();
+                    return { error: 'Client disconnected', aborted: true };
+                }
                 if (cleared && retryCount < MAX_RETRY_COUNT) {
                     logWarn(`Captcha solved during chat creation; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
                     await delay(RETRY_DELAY);
                     releasePage();
-                    return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+                    return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried, options);
                 }
                 if (!cleared) logWarn('Captcha not solved before timeout during chat creation');
                 releasePage();
@@ -2801,7 +2848,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             if (retryCount < MAX_RETRY_COUNT) {
                 await delay(RETRY_DELAY);
                 releasePage();
-                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried, options);
             }
             releasePage();
             return { error: 'Qwen rejected chat creation at the WAF layer (no captcha was shown). Please retry shortly.' };
@@ -2811,12 +2858,16 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         // page, /report pointer): wait for the user, then retry (finding #4).
         if (isCaptchaResponse({ ...result, errorBody: errorText })) {
             notifyCaptcha('create-chat', 'create-chat');
-            const cleared = await waitForCaptchaClear(page);
+            const cleared = await waitForCreateChatCaptcha(page, options);
+            if (options.signal?.aborted) {
+                releasePage();
+                return { error: 'Client disconnected', aborted: true };
+            }
             if (cleared && retryCount < MAX_RETRY_COUNT) {
                 logWarn(`Captcha solved during chat creation; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
                 await delay(RETRY_DELAY);
                 releasePage();
-                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried);
+                return createChatV2(model, title, retryCount + 1, chatType, tokenObj, skipPageTokenSync, authRetried, options);
             }
             if (!cleared) logWarn('Captcha not solved before timeout during chat creation');
             releasePage();
@@ -2841,7 +2892,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             tokenObj = refreshed;
             logInfo(`Retrying chat creation with refreshed token (attempt ${retryCount + 2})`);
             releasePage();
-            return createChatV2(model, title, retryCount + 1, chatType, tokenObj, true, true);
+            return createChatV2(model, title, retryCount + 1, chatType, tokenObj, true, true, options);
         }
 
         // Shared classifier (gotcha #36): HTTP 429 and HTTP 200 error bodies
@@ -2868,7 +2919,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             logWarn(`Chat creation: ${result.status || result.error || 'network error'}, retry ${retryCount + 1}/${MAX_RETRY_COUNT} after ${RETRY_DELAY}ms...`);
             await delay(RETRY_DELAY);
             releasePage();
-            return createChatV2(model, title, retryCount + 1, chatType, tokenObj);
+            return createChatV2(model, title, retryCount + 1, chatType, tokenObj, false, false, options);
         }
 
         const cleanError = (isTransient || isNetworkError)
@@ -2877,6 +2928,11 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         logError(`Error creating chat: ${result.status || 'unknown'} (attempt ${retryCount + 1})`);
         return { error: cleanError, ...(result.status ? { status: result.status } : {}) };
     } catch (error) {
+        // Stop while the attempt was failing (e.g. the cancelled POST): not an error, and no protocol-timeout retry
+        if (options.signal?.aborted) {
+            releasePage();
+            return { error: 'Client disconnected', aborted: true };
+        }
         logError('Error creating chat', error);
         const text = String(error);
         // A frozen tab can also time out while creating the chat (seen at
@@ -2885,7 +2941,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             logWarn(`Chat creation protocol timeout; retrying (${retryCount + 1}/${MAX_RETRY_COUNT})`);
             await delay(RETRY_DELAY);
             releasePage();
-            return createChatV2(model, title, retryCount + 1, chatType, tokenObj);
+            return createChatV2(model, title, retryCount + 1, chatType, tokenObj, false, false, options);
         }
         const protocolTimeout = isProtocolTimeoutError({ error: text });
         return {

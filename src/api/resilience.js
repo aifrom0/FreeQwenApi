@@ -223,6 +223,33 @@ export function isCaptchaResponse(response = {}) {
     }));
 }
 
+/**
+ * Did this network chunk carry a `data:` frame? A bare keep-alive (`: ping` comment, blank lines, stray fields)
+ * only proves the socket is open; it must not push back the idle deadline of a generation that has stopped
+ * producing. Same definition the completion grace timer uses. `pendingBuffer` is the unterminated line left from
+ * the previous chunk: its continuation belongs to that line (so the tail of a split `data:` line counts, the tail
+ * of a split `: ping` does not). A chunk that decodes to '' (a UTF-8 character cut in two) still extends a pending
+ * `data:` line, which is real data.
+ */
+export function hasSseProgress(chunkText, pendingBuffer = '') {
+    const segments = String(chunkText || '').split('\n');
+    segments[0] = String(pendingBuffer || '') + segments[0];
+    return segments.some(segment => segment.trim().startsWith('data:'));
+}
+
+/**
+ * Drop the optional `/v1` `/v2` segments of an API path (OpenAI-style clients prepend them) and collapse repeated
+ * slashes, in the PATHNAME only. The query string is data: `?url=https://cdn.example/output/v2/x.png` must reach
+ * the handler untouched (the old one-liner stripped `/v2` and collapsed `//` inside it).
+ */
+export function stripApiVersion(url) {
+    const raw = String(url || '');
+    const q = raw.indexOf('?');
+    const pathname = q < 0 ? raw : raw.slice(0, q);
+    const query = q < 0 ? '' : raw.slice(q);
+    return (pathname.replace(/\/v[12](?=\/|$)/g, '').replace(/\/+/g, '/') || '/') + query;
+}
+
 const STALE_CHAT_OR_PARENT_RE = /chat(?:_|\s+)(?:(?:is|does)[_\s]+)?not[_\s]+exist|chat[_\s]+not[_\s]+found|parent(?:_?id)?[_\s]*(?:(?:is|does)[_\s]+)?not[_\s]+(?:found|exist)|message[_\s]+not[_\s]+found|record[_\s]+not[_\s]+found/i;
 
 /**
