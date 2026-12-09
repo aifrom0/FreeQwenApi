@@ -238,7 +238,7 @@ check('createChatV2 takes the caller options and every recursive retry passes th
     for (const call of recursive) assert.ok(call.endsWith('options);'), call);
     assert.ok(!/waitForCaptchaClear\(page\);/.test(body), 'an unbounded default captcha wait is still there');
     assert.equal((body.match(/waitForCreateChatCaptcha\(page, options\)/g) || []).length, 2);
-    assert.ok((body.match(/options\.signal\?\.aborted/g) || []).length >= 2);
+    assert.ok((body.match(/options\.signal\?\.aborted/g) || []).length >= 6, 'a Stop guard went missing in createChatV2');
 });
 check('sendMessage hands Stop, the captcha notice and the wait length to chat creation and returns a plain abort (wiring)', () => {
     const src = readSrc('chat.js').replace(/\r\n/g, '\n');
@@ -269,7 +269,8 @@ check('the query string is data: a URL inside it keeps its /v2 segment and its d
 check('routes.js delegates to stripApiVersion instead of rewriting the whole req.url (wiring)', () => {
     const src = readSrc('routes.js');
     assert.ok(src.includes('req.url = stripApiVersion(req.url);'));
-    assert.ok(!src.includes("req.url.replace(/\\/v[12]"), 'the inline /v1 /v2 rewrite is back');
+    // narrow tripwire: only the version-prefix rewrite is forbidden (any spelling), not every future req.url rewrite
+    assert.ok(!/req\.url[^\n]*\/v\[12\]/.test(src), 'the inline /v1 /v2 req.url rewrite is back');
 });
 
 check('Stop reaches the create-chat POST inside the tab and stops every retry (wiring)', () => {
@@ -277,15 +278,30 @@ check('Stop reaches the create-chat POST inside the tab and stops every retry (w
     const body = src.slice(src.indexOf('export async function createChatV2('));
     const guard = body.indexOf("if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true };");
     assert.ok(guard > 0 && guard < body.indexOf('await ensureBrowserConnection()'), 'no abort guard before an attempt starts');
-    assert.ok(body.includes('forwardAbortToBrowserFetch(page, abortId, options.signal)'));
+    const dispatchGuard = body.indexOf('// Stop can land during the awaits above');
+    const forward = body.indexOf('disposeAbortFetch = forwardAbortToBrowserFetch(page, abortId, options.signal)');
+    const tokenSync = body.indexOf('await syncTokenFromPage(page)');
+    assert.ok(dispatchGuard > 0 && forward > dispatchGuard, 'an already-aborted signal must be caught before the POST is dispatched');
+    assert.ok(tokenSync > 0 && tokenSync < dispatchGuard, 'the guard must come after the last await before dispatch (token sync included)');
     assert.ok(body.includes('window.__proxyAborts[data.abortId] = abortCtl') && body.includes('signal: abortCtl.signal'));
     assert.ok(body.includes('.finally(disposeAbortFetch)'));
     const afterPost = body.indexOf('options.signal?.aborted && !(result.success && result.data?.success)');
     assert.ok(afterPost > 0 && afterPost < body.indexOf('isWafRejectionResponse({ ...result'), 'the abort check must precede every retry branch');
-    assert.ok(body.includes("} catch (error) {\n        // Stop while the attempt was failing"), 'the catch/protocol-timeout retry must check Stop first');
+    assert.ok(/\} catch \(error\) \{[\s\S]{0,200}?\/\/ Stop while the attempt was failing/.test(body), 'the catch/protocol-timeout retry must check Stop first');
 });
 
-const TOTAL = 6 + 8 + 1 + 3 + 3 + 7 + 2 + 3 + 1;
+check('POST /api/chats hands Stop and the non-stream captcha wait to createChatV2 (wiring)', () => {
+    const src = readSrc('routes.js');
+    const at = src.indexOf("router.post('/chats'");
+    assert.ok(at > 0, 'the /chats route is gone');
+    const body = src.slice(at, src.indexOf("router.get('/chat/completions'", at));
+    assert.ok(body.includes('const signal = clientAbortSignal(res);'), 'Stop is not watched while creating a chat');
+    assert.ok(body.includes('captchaWaitMs: CAPTCHA_WAIT_NONSTREAM_MS'), 'a non-stream endpoint must not wait 5 minutes');
+    assert.ok(body.includes('if (result.aborted || signal.aborted)'));
+    assert.ok(/CAPTCHA_WAIT_NONSTREAM_MS[^;]*\} from '\.\.\/config\.js'/.test(src));
+});
+
+const TOTAL = 6 + 8 + 1 + 3 + 3 + 7 + 2 + 3 + 1 + 1;
 console.log(`\nchecks: ${checks}`);
 console.log(checks === TOTAL ? 'PASS' : `FAIL (expected ${TOTAL} checks, got ${checks})`);
 process.exit(checks === TOTAL ? 0 : 1);

@@ -2728,6 +2728,7 @@ async function refreshTokenAfter401(browserContext, failedToken, tokenObj) {
 export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', retryCount = 0, chatType = 't2t', tokenObj = null, skipPageTokenSync = false, authRetried = false, options = {}) {
     // Stop before (or between) attempts: never start another POST /chats/new for a client that is gone.
     if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true };
+    let disposeAbortFetch = () => {};   // set once the POST is dispatched; the catch below releases it too
     await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized' };
@@ -2760,10 +2761,17 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         const requestToken = authToken;
 
         const payload = { title, models: [model], chat_mode: 'normal', chat_type: chatType, timestamp: Date.now() };
+        // Stop can land during the awaits above (browser, tab, token, captcha preflight). forwardAbortToBrowserFetch fires at
+        // once for an already-aborted signal, i.e. BEFORE the POST creates its controller, so the POST would go out with
+        // nothing able to cancel it: bail out here instead.
+        if (options.signal?.aborted) {
+            releasePage();
+            return { error: 'Client disconnected', aborted: true };
+        }
         // Lets a client Stop reach the POST running inside the tab (forwardAbortToBrowserFetch), like the completion fetch.
         const abortId = `create-${Date.now()}-${Math.random().toString(16).slice(2)}`;
         const requestBody = { apiUrl: CREATE_CHAT_URL, payload, token: requestToken, headers: loadBaxiaHeaders() || null, abortId };
-        const disposeAbortFetch = forwardAbortToBrowserFetch(page, abortId, options.signal);
+        disposeAbortFetch = forwardAbortToBrowserFetch(page, abortId, options.signal);
 
         const result = await page.evaluate(async (data) => {
             const abortCtl = new AbortController();
@@ -2798,7 +2806,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
                     data: parsed
                 };
             } catch (error) {
-                return { success: false, error: error.toString(), clientAborted: Boolean(abortCtl.__proxyClientAborted) };
+                return { success: false, error: error.toString() };
             } finally {
                 if (window.__proxyAborts) delete window.__proxyAborts[data.abortId];
             }
@@ -2811,7 +2819,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
             return { error: 'Client disconnected', aborted: true };
         }
 
-        if (result.success && result.data.success) {
+        if (result.success && result.data?.success) {
             logInfo(`Chat created: ${result.data.data.id}`);
             releasePage();
             return { success: true, chatId: result.data.data.id, requestId: result.data.request_id, authRetried };
@@ -2928,6 +2936,7 @@ export async function createChatV2(model = DEFAULT_MODEL, title = 'New chat', re
         logError(`Error creating chat: ${result.status || 'unknown'} (attempt ${retryCount + 1})`);
         return { error: cleanError, ...(result.status ? { status: result.status } : {}) };
     } catch (error) {
+        disposeAbortFetch();   // a synchronous throw from page.evaluate skips the .finally above
         // Stop while the attempt was failing (e.g. the cancelled POST): not an error, and no protocol-timeout retry
         if (options.signal?.aborted) {
             releasePage();

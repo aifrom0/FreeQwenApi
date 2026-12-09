@@ -7,7 +7,7 @@ import { resolveRequestedModel } from './modelMapping.js';
 import { getStsToken, uploadFileToQwen, prepareOpenAIImages, assembleSplitHistoryOutcome } from './fileUpload.js';
 import { loadHistory, saveHistory } from './chatHistory.js';
 import { generateImage, getAvailableImageModels, checkImageApiAvailability } from './imageGeneration.js';
-import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE, USE_RESPONSE_ID_PARENT, SESSION_FORK_ON_REWIND, SESSION_ALLOW_UNSCOPED, SESSION_ASSISTANT_DELTA, SESSION_VERIFY_ASSISTANT_TEXT } from '../config.js';
+import { MAX_FILE_SIZE, UPLOADS_DIR, DEFAULT_MODEL, STREAMING_CHUNK_DELAY, CHAT_MEDIA_MODEL, ALLOW_UNSCOPED_SESSION_CHAT_RESTORE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS, MAX_PROMPT_CHARS, FALLBACK_UNKNOWN_MODEL, SPLIT_HISTORY_USER_MESSAGE, USE_RESPONSE_ID_PARENT, SESSION_FORK_ON_REWIND, SESSION_ALLOW_UNSCOPED, SESSION_ASSISTANT_DELTA, SESSION_VERIFY_ASSISTANT_TEXT, SESSION_VERIFY_EXPLICIT_HISTORY, CAPTCHA_WAIT_NONSTREAM_MS } from '../config.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -1382,7 +1382,17 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             }
             const chatModel = resolvedModel.model;
             logInfo(`Creating new chat${name ? ` with name: ${name}` : ''}, model: ${chatModel}`);
-            const result = await createChatV2(chatModel, name || 'New chat');
+            // Same contract as the completion route: Stop ends a captcha wait and the tab goes back to the pool. This
+            // endpoint is non-stream, so it waits CAPTCHA_WAIT_NONSTREAM_MS, not 5 minutes.
+            const signal = clientAbortSignal(res);
+            const result = await createChatV2(chatModel, name || 'New chat', 0, 't2t', null, false, false, {
+                signal,
+                captchaWaitMs: CAPTCHA_WAIT_NONSTREAM_MS
+            });
+            if (result.aborted || signal.aborted) {
+                logInfo('Client disconnected while creating a chat; nothing further to send');
+                return res.end();
+            }
             if (result.error) {
                 logError(`Error creating chat: ${result.error}`);
                 return res.status(errorResponseStatus(result)).json({ error: result.error });
@@ -1468,6 +1478,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     allowUnscoped: SESSION_ALLOW_UNSCOPED,
                     allowAssistantDelta: SESSION_ASSISTANT_DELTA,
                     verifyAssistantText: SESSION_VERIFY_ASSISTANT_TEXT,
+                    verifyExplicitHistory: SESSION_VERIFY_EXPLICIT_HISTORY,
                     model: planModel
                 });
                 isContinueOrFork = (sessionPlan.kind === 'continue' || sessionPlan.kind === 'fork')

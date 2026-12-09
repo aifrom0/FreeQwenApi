@@ -237,6 +237,7 @@ export function looseText(s) {
                 .replace(/^[ \t]*[-*+\u2022][ \t]+/gm, '')
                 .replace(/[*_~`#>|\\]/g, '')
                 .replace(/\s+/g, '')))
+        .filter(part => part !== '')
         .join('\u0001');
 }
 
@@ -304,6 +305,12 @@ function isValidDelta(delta, { allowAssistantText = false } = {}) {
         if (r === 'tool' || r === 'function') return false;
         return r !== 'assistant' || isPlainAssistantText(m);
     });
+}
+
+function countLeadingSystem(messages) {
+    let n = 0;
+    while (n < messages.length && normalizeRole(messages[n]) === 'system') n++;
+    return n;
 }
 
 /**
@@ -607,6 +614,7 @@ export class SessionStore {
         allowUnscoped = true,
         allowAssistantDelta = true,
         verifyAssistantText = true,
+        verifyExplicitHistory = true,
         model = '',
         now = Date.now()
     } = {}) {
@@ -717,15 +725,28 @@ export class SessionStore {
             // messages[0..baseN) matches what Qwen holds in that chat (there is no session to compare
             // with, e.g. after a restart). Only the tail after the last assistant message is sent.
             if (matched && verifyAssistantText) {
-                const lcpM = commonPrefix(hashes, matched.hashes);
+                // Leading system messages are skipped on both sides: a system prompt that changes every turn (date,
+                // environment) is rebuilt per request and must not look like an edited history.
+                const lead = countLeadingSystem(messages);
+                const tailC = hashes.slice(lead);
+                const tailR = matched.hashes.slice(lead);
+                const lcpM = lead + commonPrefix(tailC, tailR);
                 const editedM = fpMismatchAt(fps, matched.fps, lcpM);
                 const lastAsstM = findLastAssistantIndex(messages);
                 // We know this chat. The tail-only fallback below trusts the ids: right for a client that only sends new
-                // messages, wrong for one that re-sends the whole history after editing it (the chat keeps the old text).
-                // "Re-sent" = it still carries as many messages (up to its last assistant) as the chat recorded yet they
-                // do not match; a tail-only client carries fewer and stays on the fallback, so it keeps its context.
-                const resentHistory = lastAsstM + 1 >= matched.hashes.length;
-                if (editedM >= 0 || (resentHistory && lcpM < matched.hashes.length)) {
+                // input (or a window of its recent turns), wrong for one that carries the history from its start after
+                // changing it (the chat keeps the old turns). Message COUNT is not evidence: a history that was edited and
+                // then cut short is shorter than what the chat holds. The content tells them apart:
+                //   - no assistant message at all: the client sent only new input, the ids are authoritative;
+                //   - its first message sits later in the recorded history (position > 0): a window of recent turns,
+                //     older ones were trimmed on purpose, the ids are authoritative;
+                //   - otherwise it carries earlier turns from the start: up to its last assistant they must match what
+                //     the chat holds, no more and no fewer (fewer = it dropped turns the chat still contains).
+                const isWindow = tailC.length > 0 && tailR.indexOf(tailC[0]) > 0;
+                const carriesHistory = lastAsstM >= 0 && !isWindow;
+                const diverged = carriesHistory
+                    && (lcpM < Math.min(lastAsstM + 1, matched.hashes.length) || lastAsstM + 1 < matched.hashes.length);
+                if (editedM >= 0 || (verifyExplicitHistory && diverged)) {
                     return makeNew(editedM >= 0 ? 'assistant_edited' : 'explicit_history_diverged', {
                         diag: { lcp: lcpM, recorded: matched.hashes.length, resent: lastAsstM + 1, assistantEditedAt: editedM >= 0 ? editedM : null }
                     });

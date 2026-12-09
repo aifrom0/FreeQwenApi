@@ -668,7 +668,10 @@ check('looseText ignores markdown/whitespace but not wording', () => {
     assert.notEqual(looseText(nested('    ')), looseText(nested('        ')));
     const tilde = (indent) => `~~~py\nif ok:\n${indent}run()\n~~~`;
     assert.notEqual(looseText(tilde('    ')), looseText(tilde('        ')));
-    assert.equal(looseText('x\n```\nunclosed  \n  keep'), looseText('x\n```\nunclosed\nkeep'));   // unclosed fence = prose
+    // an unclosed fence is prose (markdown and indentation go), a closed one is code (both stay)
+    assert.equal(looseText('x\n```\n**unclosed**\nkeep'), looseText('x\n```\nunclosed\nkeep'));
+    assert.equal(looseText('x\n```\nunclosed  \n  keep'), looseText('x\n```\nunclosed\nkeep'));
+    assert.notEqual(looseText('x\n```\n**kept**\n```'), looseText('x\n```\nkept\n```'));
     // an empty reply still has a fingerprint ('' is reserved for "none": tool-call turns); blank == empty
     assert.notEqual(fpMessage({ role: 'assistant', content: '' }), '');
     assert.equal(fpMessage({ role: 'assistant', content: ' \n **  ' }), fpMessage({ role: 'assistant', content: '' }));
@@ -801,7 +804,7 @@ check('SESSION_ASSISTANT_DELTA / SESSION_VERIFY_ASSISTANT_TEXT default to true a
             { env, encoding: 'utf8' }
         ).trim());
     };
-    for (const name of ['SESSION_ASSISTANT_DELTA', 'SESSION_VERIFY_ASSISTANT_TEXT']) {
+    for (const name of ['SESSION_ASSISTANT_DELTA', 'SESSION_VERIFY_ASSISTANT_TEXT', 'SESSION_VERIFY_EXPLICIT_HISTORY']) {
         assert.equal(read(name, undefined), true, name);
         assert.equal(read(name, 'false'), false, name);
         assert.equal(read(name, '1'), true, name);
@@ -809,6 +812,119 @@ check('SESSION_ASSISTANT_DELTA / SESSION_VERIFY_ASSISTANT_TEXT default to true a
     const routes = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
     assert.ok(routes.includes('allowAssistantDelta: SESSION_ASSISTANT_DELTA'));
     assert.ok(routes.includes('verifyAssistantText: SESSION_VERIFY_ASSISTANT_TEXT'));
+    assert.ok(routes.includes('verifyExplicitHistory: SESSION_VERIFY_EXPLICIT_HISTORY'));
+});
+
+console.log('\nReview follow-ups (fences, empty replies, explicit ids and system prompts):');
+
+check('looseText: blank lines around or between fences are not content, the order of prose and code is', () => {
+    assert.equal(looseText('\n```py\nx\n```'), looseText('```py\nx\n```'));
+    assert.equal(looseText('```a\n1\n```\n\n```b\n2\n```'), looseText('```a\n1\n```\n```b\n2\n```'));
+    assert.equal(looseText('x\n```py\n1\n```\n'), looseText('x\n```py\n1\n```'));
+    assert.notEqual(looseText('x\n```py\n1\n```'), looseText('```py\n1\n```\nx'));
+});
+check('a commit that recorded no text is an edit when the client resends the full reply (also with explicit ids)', () => {
+    const store = new SessionStore();
+    const head = [{ role: 'system', content: 'S' }, { role: 'user', content: 'q1' }];
+    const p1 = store.plan({ messages: head, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-lost', responseId: 'R1', assistantContent: '' });
+    const resent = [...head, { role: 'assistant', content: 'the full reply' }, { role: 'user', content: 'q2' }];
+    const p = store.plan({ messages: resent, clientKey: 'ck' });
+    assert.equal(p.kind, 'new');
+    assert.ok(p.reason.startsWith('assistant_edited@2/'), p.reason);
+    const stillEmpty = [...head, { role: 'assistant', content: '' }, { role: 'user', content: 'q2' }];
+    const same = store.plan({ messages: stillEmpty, clientKey: 'ck' });
+    assert.equal(same.kind, 'continue');
+    assert.equal(same.parentId, 'R1');
+    const explicit = store.plan({ messages: resent, clientKey: 'ck', explicitChatId: 'chat-lost', explicitParentId: 'R1' });
+    assert.equal(explicit.kind, 'new');
+    assert.equal(explicit.reason, 'assistant_edited');
+});
+check('a cached-empty session cannot outrank an exact fingerprint match by having a longer prefix', () => {
+    const store = new SessionStore();
+    const head = [{ role: 'user', content: 'Help' }];
+    const pB = store.plan({ messages: head, clientKey: 'ck' });
+    store.commit(pB, { chatId: 'chat-B', responseId: 'rB', assistantContent: 'Answer B' });
+    const pA = store.plan({ messages: head, clientKey: 'ck', forceNewChat: true });
+    store.commit(pA, { chatId: 'chat-A', responseId: 'rA', assistantContent: '' });
+    const a2 = [...head, { role: 'assistant', content: '' }, { role: 'user', content: 'More' }];
+    const pA2 = store.plan({ messages: a2, clientKey: 'ck' });
+    assert.equal(pA2.chatId, 'chat-A');
+    store.beginTurn(pA2);
+    store.commit(pA2, { chatId: 'chat-A', responseId: 'rA2', assistantContent: 'A2' });
+    // A now has the longer prefix (4 vs 2) but its recorded reply is empty: the exact match must win.
+    const incoming = [...head, { role: 'assistant', content: 'Answer B' }, { role: 'user', content: 'More' }];
+    const p = store.plan({ messages: incoming, clientKey: 'ck' });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.chatId, 'chat-B');
+    assert.equal(p.parentId, 'rB');
+});
+check('explicit ids: a system prompt that changes every turn is not an edit; real edits behind it still are', () => {
+    const store = new SessionStore();
+    const first = [{ role: 'system', content: 'Today is Monday' }, { role: 'user', content: 'q1' }];
+    const p1 = store.plan({ messages: first, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-sys', responseId: 'R1', assistantContent: 'A1' });
+    const idsOf = { explicitChatId: 'chat-sys', explicitParentId: 'R1' };
+    const sys2 = { role: 'system', content: 'Today is Tuesday' };
+    const next = [sys2, { role: 'user', content: 'q1' }, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' }];
+    const p = store.plan({ messages: next, clientKey: 'ck', ...idsOf });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.reason, 'explicit_parent_id');
+    assert.equal(p.parentId, 'R1');
+    const assistantEdit = [sys2, next[1], { role: 'assistant', content: 'CHANGED' }, next[3]];
+    const e = store.plan({ messages: assistantEdit, clientKey: 'ck', ...idsOf });
+    assert.equal(e.kind, 'new');
+    assert.equal(e.reason, 'assistant_edited');
+    const userEdit = [sys2, { role: 'user', content: 'q1 (edited)' }, next[2], next[3]];
+    assert.equal(store.plan({ messages: userEdit, clientKey: 'ck', ...idsOf }).reason, 'explicit_history_diverged');
+});
+check('explicit ids: a history that was edited and then cut short is rebuilt; a window and a tail-only client keep their chat', () => {
+    const store = new SessionStore();
+    const m1 = [{ role: 'user', content: 'Deploy to PRODUCTION?' }];
+    const p1 = store.plan({ messages: m1, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-cut', responseId: 'R1', assistantContent: 'Yes, deploying to PRODUCTION' });
+    const m2 = [...m1, { role: 'assistant', content: 'Yes, deploying to PRODUCTION' }, { role: 'user', content: 'And then?' }];
+    const p2 = store.plan({ messages: m2, clientKey: 'ck' });
+    store.beginTurn(p2);
+    store.commit(p2, { chatId: 'chat-cut', responseId: 'R2', assistantContent: 'Then verify' });    // 4 messages recorded
+    const idsOf = { explicitChatId: 'chat-cut', explicitParentId: 'R2' };
+    const asst = (content) => ({ role: 'assistant', content });
+    const usr = (content) => ({ role: 'user', content });
+    const target = usr('Use the target above.');
+    // 3 messages, shorter than the 4 recorded: the count must not make an edited history look like new input
+    const userEdited = store.plan({ messages: [usr('Deploy to STAGING?'), asst('Yes, deploying to PRODUCTION'), target], clientKey: 'ck', ...idsOf });
+    assert.equal(userEdited.kind, 'new');
+    assert.equal(userEdited.reason, 'explicit_history_diverged');
+    const assistantEdited = store.plan({ messages: [m1[0], asst('Yes, deploying to STAGING only'), target], clientKey: 'ck', ...idsOf });
+    assert.equal(assistantEdited.kind, 'new');
+    assert.equal(assistantEdited.reason, 'assistant_edited');
+    // rewound without any edit: the chat still contains the dropped turns
+    const rewound = store.plan({ messages: [m1[0], asst('Yes, deploying to PRODUCTION'), target], clientKey: 'ck', ...idsOf });
+    assert.equal(rewound.kind, 'new');
+    assert.equal(rewound.reason, 'explicit_history_diverged');
+    // a window of recent turns (oldest trimmed) and a client that sends only new input stay on the trusted fallback
+    const windowed = store.plan({ messages: [usr('And then?'), asst('Then verify'), target], clientKey: 'ck', ...idsOf });
+    assert.equal(windowed.kind, 'continue');
+    assert.equal(windowed.reason, 'explicit_parent_id');
+    const tailOnly = store.plan({ messages: [target], clientKey: 'ck', ...idsOf });
+    assert.equal(tailOnly.kind, 'continue');
+    assert.equal(tailOnly.reason, 'explicit_parent_id');
+    // the switch turns off only the history rule
+    const off = store.plan({ messages: [usr('Deploy to STAGING?'), asst('Yes, deploying to PRODUCTION'), target], clientKey: 'ck', ...idsOf, verifyExplicitHistory: false });
+    assert.equal(off.kind, 'continue');
+});
+check('verifyExplicitHistory:false turns off only the re-sent-history rule, not the assistant-edit guard', () => {
+    const store = new SessionStore();
+    const first = [{ role: 'system', content: 'S' }, { role: 'user', content: 'q1' }];
+    const p1 = store.plan({ messages: first, clientKey: 'ck' });
+    store.commit(p1, { chatId: 'chat-flag', responseId: 'R1', assistantContent: 'A1' });
+    const idsOf = { explicitChatId: 'chat-flag', explicitParentId: 'R1', verifyExplicitHistory: false };
+    const userEdit = [first[0], { role: 'user', content: 'q1 (edited)' }, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'q2' }];
+    const u = store.plan({ messages: userEdit, clientKey: 'ck', ...idsOf });
+    assert.equal(u.kind, 'continue');
+    assert.equal(u.reason, 'explicit_parent_id');
+    const assistantEdit = [first[0], first[1], { role: 'assistant', content: 'CHANGED' }, { role: 'user', content: 'q2' }];
+    assert.equal(store.plan({ messages: assistantEdit, clientKey: 'ck', ...idsOf }).reason, 'assistant_edited');
 });
 
 console.log(`\nchecks: ${checks}`);

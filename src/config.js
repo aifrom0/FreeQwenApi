@@ -127,7 +127,8 @@ export const SESSION_FORK_ON_REWIND = process.env.SESSION_FORK_ON_REWIND === und
     : toBoolean(process.env.SESSION_FORK_ON_REWIND);
 // Keep continuing a session when the delta still holds plain assistant text (e.g. the client kept the
 // half-written reply after the user pressed Stop). Off = legacy behaviour: `bad_delta` -> new chat with
-// the full history. Used wherever a session we already know is matched: history-prefix (unscoped /\n// conversation_id) and explicit chat id / parent id.
+// the full history. Used wherever a session we already know is matched: history-prefix (unscoped /
+// conversation_id) and explicit chat id / parent id.
 export const SESSION_ASSISTANT_DELTA = process.env.SESSION_ASSISTANT_DELTA === undefined
     ? true
     : toBoolean(process.env.SESSION_ASSISTANT_DELTA);
@@ -138,6 +139,14 @@ export const SESSION_ASSISTANT_DELTA = process.env.SESSION_ASSISTANT_DELTA === u
 export const SESSION_VERIFY_ASSISTANT_TEXT = process.env.SESSION_VERIFY_ASSISTANT_TEXT === undefined
     ? true
     : toBoolean(process.env.SESSION_VERIFY_ASSISTANT_TEXT);
+// Explicit chat id + parent id: when the client carries the history from its start (it has an assistant message and is not
+// just a window of recent turns) and that history does not match what the chat holds, whether edited or cut short,
+// rebuild the context instead of trusting the ids and sending only the tail. Message count is not evidence: a history
+// that was edited and then cut short is shorter than the chat. Leading system messages are ignored. Off = trust the
+// ids (an edited assistant message is still caught by SESSION_VERIFY_ASSISTANT_TEXT).
+export const SESSION_VERIFY_EXPLICIT_HISTORY = process.env.SESSION_VERIFY_EXPLICIT_HISTORY === undefined
+    ? true
+    : toBoolean(process.env.SESSION_VERIFY_EXPLICIT_HISTORY);
 // Qwen chat history cleanup mode for proxy-created Qwen chats.
 //   all / 1 / true     (default) - delete chats created by this proxy after response;
 //   failed             - delete only failed/errored chats;
