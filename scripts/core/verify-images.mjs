@@ -36,6 +36,7 @@ check('only the last user turn is uploaded', () => {
 check('old image parts are replaced with a short placeholder', () => {
     const messages = [
         { role: 'user', content: [text('old'), img('data:image/png;base64,OLD')] },
+        { role: 'assistant', content: 'seen it' },
         { role: 'user', content: [text('new'), img('data:image/png;base64,NEW')] }
     ];
     collectImageParts(messages);

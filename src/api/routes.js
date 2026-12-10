@@ -19,7 +19,7 @@ import { reasoningOptionsFromEffort } from './reasoning.js';
 import { finalizeParsedToolCalls, toolNames, toolRequiredParams, splitQwenToolPrompt, buildContinuationDeltaPrompt, normalizeToolName, forcedToolName, enforceToolChoice, isToolChoiceViolation, isHallucinatedToolResultDrop, toolChoiceRequiresCall, describeMissingToolCall } from './toolCalls.js';
 import { sessionStore, turnChatOwnership } from './sessionStore.js';
 import { normalizeUsage } from './usage.js';
-import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup, stripApiVersion } from './resilience.js';
+import { errorResponseStatus, errorTypeForResult, errorCodeForResult, nonStreamErrorBody, chatIdSurvivesCleanup as survivesCleanup, shouldDeleteChat, cleanedCompletionChoices, mediaErrorBody, pickImageUrl, finishReasonFor, stripApiVersion } from './resilience.js';
 
 // Control messages (captcha status, upstream errors) must never go into
 // `delta.content`: OpenAI clients concatenate that field into the assistant's
@@ -323,7 +323,7 @@ function cleanupEphemeralChat(result, requestContext = {}) {
         return;
     }
 
-    const shouldDelete = AUTO_DELETE_CHATS || (DELETE_FAILED_CHATS && failed);
+    const shouldDelete = shouldDeleteChat({ autoDeleteAll: AUTO_DELETE_CHATS, deleteFailed: DELETE_FAILED_CHATS, failed });
     if (!shouldDelete) {
         logDebug(`[chat-cleanup] skip ${JSON.stringify({ ...base, reason: 'mode_does_not_apply' })}`);
         return;
@@ -907,7 +907,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             writeSse({
                 id: 'chatcmpl-stream', object: 'chat.completion.chunk',
                 created: Math.floor(Date.now() / 1000), model: mappedModel,
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                choices: [{ index: 0, delta: {}, finish_reason: finishReasonFor(result) }],
                 usage
             });
             res.write('data: [DONE]\n\n');
@@ -1176,7 +1176,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         created: Math.floor(Date.now() / 1000),
                         model: mappedModel || DEFAULT_MODEL,
                         choices: [
-                            { index: 0, delta: {}, finish_reason: 'stop' }
+                            { index: 0, delta: {}, finish_reason: finishReasonFor(result) }
                         ],
                         usage
                     });
@@ -2004,7 +2004,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                         created: Math.floor(Date.now() / 1000),
                         model: mappedModel || DEFAULT_MODEL,
                         choices: [
-                            { index: 0, delta: {}, finish_reason: 'stop' }
+                            { index: 0, delta: {}, finish_reason: finishReasonFor(result) }
                         ],
                         usage,
                         ...(survived ? {
@@ -2076,15 +2076,9 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                     object: "chat.completion",
                     created: Math.floor(Date.now() / 1000),
                     model: result.model || mappedModel || DEFAULT_MODEL,
-                    choices: result.choices || [{
-                        index: 0,
-                        message: {
-                            role: "assistant",
-                            content: finalContent,
-                            ...(finalReasoning ? { reasoning_content: finalReasoning } : {})
-                        },
-                        finish_reason: "stop"
-                    }],
+                    // The cleaned text, not the raw upstream one: the session commit, the saved history and the
+                    // client must all hold the same answer (a dropped tool-call fence must not reach the client).
+                    choices: cleanedCompletionChoices(result, finalContent, finalReasoning),
                     usage: normalizeUsage(result.usage, {
                         ...usageContext,
                         completionText: finalContent,
@@ -2164,27 +2158,34 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
         }
     });
 
-    // Endpoint for saving chat history (for Open WebUI)
+    // Endpoint for saving chat history (for Open WebUI): the same store the chat endpoints write to.
     router.post('/chats/:chatId/history', async (req, res) => {
         try {
             const { chatId } = req.params;
             const { messages } = req.body;
 
             logInfo(`Request to save history for chat: ${chatId}`);
+            // loadHistory/saveHistory swallow a bad id, so refuse it here instead of reporting a save that never happened.
+            if (!/^[a-zA-Z0-9_-]+$/.test(chatId || '')) return res.status(400).json({ error: 'Invalid chat id' });
 
             if (!messages || !Array.isArray(messages)) {
                 logError('Message history not specified or invalid');
                 return res.status(400).json({ error: 'Message history must be an array' });
             }
 
-            // Here you can add logic for saving history
-            // For now just confirm saving
+            const current = loadHistory(chatId);
+            if (!saveHistory(chatId, { ...current, messages })) {
+                return res.status(500).json({ success: false, error: 'Failed to save chat history' });
+            }
             res.json({
                 success: true,
                 chatId: chatId,
                 messagesCount: messages.length
             });
         } catch (error) {
+            if (/Path traversal|Invalid chat/i.test(error.message || '')) {
+                return res.status(400).json({ error: 'Invalid chat id' });
+            }
             logError('Error saving chat history', error);
             res.status(500).json({ error: 'Internal server error' });
         }
@@ -2196,15 +2197,18 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
             const { chatId } = req.params;
 
             logInfo(`History request for chat: ${chatId}`);
+            if (!/^[a-zA-Z0-9_-]+$/.test(chatId || '')) return res.status(400).json({ error: 'Invalid chat id' });
 
-            // Here you can add logic for getting history from DB
-            // For now return empty history
+            const chat = loadHistory(chatId);
             res.json({
                 success: true,
                 chatId: chatId,
-                messages: []
+                messages: Array.isArray(chat.messages) ? chat.messages : []
             });
         } catch (error) {
+            if (/Path traversal|Invalid chat/i.test(error.message || '')) {
+                return res.status(400).json({ error: 'Invalid chat id' });
+            }
             logError('Error getting chat history', error);
             res.status(500).json({ error: 'Internal server error' });
         }
@@ -2280,6 +2284,8 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
      * For legacy DashScope mode pass `provider: "dashscope"`.
      */
     router.post('/images/generations', async (req, res) => {
+        // Client left (Stop / closed tab): stops the upstream request instead of waiting it out.
+        const signal = clientAbortSignal(res);
         try {
             const { prompt, model, n, size, response_format, provider } = req.body;
 
@@ -2342,16 +2348,31 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 null,
                 't2i',
                 aspectRatio,
-                true
+                true,
+                0,
+                null,
+                { signal }
             );
+            if (result.aborted || signal.aborted) return res.end();
 
             if (result.error) {
                 logError(`Qwen Chat image generation error: ${result.error}`);
-                return res.status(500).json({ error: 'Image generation error via Qwen Chat', message: result.error, details: result.details });
+                const { status, body } = mediaErrorBody(result, 'Image generation error via Qwen Chat');
+                return res.status(status).json(body);
             }
 
-            const imageUrl = extractMediaUrl(result, 'image') || result.choices?.[0]?.message?.content || null;
+            const replyText = String(result.choices?.[0]?.message?.content || '').trim();
+            const imageUrl = pickImageUrl(extractMediaUrl(result, 'image'), replyText);
             if (!imageUrl) {
+                // A refusal or any other text is not an image: say so instead of returning it as a URL.
+                if (replyText) {
+                    return res.status(422).json({
+                        error: 'Qwen Chat did not generate an image',
+                        message: replyText.length > 500 ? `${replyText.slice(0, 497)}...` : replyText,
+                        type: 'invalid_request_error',
+                        code: 'image_not_generated'
+                    });
+                }
                 return res.status(502).json({
                     error: 'Qwen Chat did not return image URL',
                     raw: result
@@ -2370,6 +2391,7 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
      * POST /api/videos/generations - Video generation via Qwen Chat (`chatType: t2v`).
      */
     router.post('/videos/generations', async (req, res) => {
+        const signal = clientAbortSignal(res);
         try {
             const { prompt, model, size, wait, waitForCompletion } = req.body;
             const shouldWait = waitForCompletion ?? wait ?? true;
@@ -2401,12 +2423,17 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
                 null,
                 't2v',
                 aspectRatio,
-                shouldWait
+                shouldWait,
+                0,
+                null,
+                { signal }
             );
+            if (result.aborted || signal.aborted) return res.end();
 
             if (result.error) {
                 logError(`Qwen Chat video generation error: ${result.error}`);
-                return res.status(500).json({ error: 'Video generation error via Qwen Chat', message: result.error, details: result.details, task_id: result.task_id });
+                const { status, body } = mediaErrorBody(result, 'Video generation error via Qwen Chat');
+                return res.status(status).json(body);
             }
 
             const response = buildVideoResponse({ result, prompt, model: chatModel, waitForCompletion: shouldWait });
@@ -2422,12 +2449,14 @@ function writeToolCallsSse(res, mappedModel, result, toolCalls, cleanText = '', 
      * GET /api/tasks/status/:taskId - Status of a long-running Qwen Chat task (video and other async jobs).
      */
     router.get('/tasks/status/:taskId', async (req, res) => {
+        const signal = clientAbortSignal(res);
         try {
             const { taskId } = req.params;
             const wait = ['1', 'true', 'yes'].includes(String(req.query.wait || '').toLowerCase());
             if (!taskId) return res.status(400).json({ error: 'taskId is required' });
 
-            const result = await pollQwenTaskStatus(taskId, wait);
+            const result = await pollQwenTaskStatus(taskId, wait, { signal });
+            if (result.aborted || signal.aborted) return res.end();
             if (result.error && !result.data) {
                 return res.status(500).json(result);
             }

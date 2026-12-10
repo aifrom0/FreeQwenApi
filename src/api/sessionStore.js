@@ -15,6 +15,7 @@ import {
     SESSION_MAX_SESSIONS,
     SESSION_MAX_TURNS
 } from '../config.js';
+import { attachmentFromPart } from './attachmentParts.js';
 
 const MAX_CHECKPOINTS = 200;
 const MAX_RESPONSE_MAP = 500;
@@ -106,25 +107,22 @@ function attachmentFingerprint(m) {
     let idx = 0;
 
     if (Array.isArray(m.content)) {
+        // Same reader as the uploader (attachmentParts.js): every shape that gets uploaded is part of the
+        // fingerprint, so editing an attachment of an earlier turn is seen as an edit.
         for (const part of m.content) {
-            if (!part || typeof part !== 'object') continue;
-            if (part.type === 'image_url') {
-                const url = typeof part.image_url === 'string' ? part.image_url : part.image_url?.url;
-                if (url) {
+            const att = attachmentFromPart(part);
+            if (att) {
+                idx += 1;
+                const digest = digestStr(String(att.source).replace(/\s+/g, ''));
+                out.push(att.kind === 'image' ? ['img', idx, digest] : ['doc', idx, String(att.filename || ''), digest]);
+            } else if (part && typeof part === 'object' && (part.type === 'file' || part.type === 'input_file')) {
+                // Not uploadable (e.g. an opaque file_id): still part of the turn's identity.
+                const fileObj = part.file && typeof part.file === 'object' ? part.file : part;
+                const ref = fileObj.file_id || fileObj.id || '';
+                if (ref) {
                     idx += 1;
-                    out.push(['img', idx, digestStr(String(url).replace(/\s+/g, ''))]);
+                    out.push(['doc', idx, String(fileObj.filename || fileObj.name || ''), digestStr(String(ref))]);
                 }
-            } else if (part.type === 'image' && part.image) {
-                idx += 1;
-                out.push(['img', idx, digestStr(String(part.image).replace(/\s+/g, ''))]);
-            } else if (part.type === 'file' || part.type === 'input_file') {
-                const fileObj = part.file && typeof part.file === 'object' ? part.file : null;
-                const name = fileObj?.filename || fileObj?.name || part.filename || part.name || '';
-                const payload = fileObj?.file_data || fileObj?.data || fileObj?.url || fileObj?.file_id
-                    || part.file_data || part.data || part.url || part.file_id
-                    || (typeof part.file === 'string' ? part.file : '');
-                idx += 1;
-                out.push(['doc', idx, String(name), digestStr(String(payload).replace(/\s+/g, ''))]);
             }
         }
     }
@@ -307,6 +305,40 @@ function isValidDelta(delta, { allowAssistantText = false } = {}) {
     });
 }
 
+/**
+ * Where does a client's window of recent turns sit inside what the session recorded?
+ * `tailC` / `tailR`: message hashes after the leading system messages (client / recorded); `fpsC` / `fpsR`: assistant
+ * text fingerprints on the same indexing. The FIRST message must be found at a recorded position > 0, and then every
+ * overlapping message has to match at its corresponding position - hash AND assistant text:
+ *   { kind: 'none' }                              not a window
+ *   { kind: 'aligned', offset, overlap }          the window repeats exactly what the session holds
+ *   { kind: 'assistant_edited', at, offset, overlap }  same turns, but the assistant text at tail index `at` changed
+ *   { kind: 'diverged' }                          starts like recorded history, a later message differs
+ */
+function alignHistoryWindow(tailC, tailR, fpsC = [], fpsR = []) {
+    if (!tailC.length) return { kind: 'none' };
+    let seen = false;
+    let edited = null;
+    for (let k = 1; k < tailR.length; k++) {
+        if (tailR[k] !== tailC[0]) continue;
+        seen = true;
+        const overlap = Math.min(tailC.length, tailR.length - k);
+        let same = true;
+        for (let i = 1; i < overlap; i++) {
+            if (tailC[i] !== tailR[k + i]) { same = false; break; }
+        }
+        if (!same) continue;
+        let at = -1;
+        for (let i = 0; i < overlap; i++) {
+            if (fpsC[i] && fpsR[k + i] && fpsC[i] !== fpsR[k + i]) { at = i; break; }
+        }
+        if (at < 0) return { kind: 'aligned', offset: k, overlap };
+        if (!edited) edited = { kind: 'assistant_edited', at, offset: k, overlap };
+    }
+    if (edited) return edited;
+    return seen ? { kind: 'diverged' } : { kind: 'none' };
+}
+
 function countLeadingSystem(messages) {
     let n = 0;
     while (n < messages.length && normalizeRole(messages[n]) === 'system') n++;
@@ -413,8 +445,20 @@ export class SessionStore {
         this.onEvict = typeof fn === 'function' ? fn : null;
     }
 
+    /** True when a session other than `session` still tracks the same Qwen chat. */
+    _chatTrackedElsewhere(session) {
+        for (const s of this.pool.values()) {
+            if (s !== session && s.chatId === session.chatId) return true;
+        }
+        return false;
+    }
+
     _notifyEvict(session, reason) {
         if (this.onEvict && session && session.chatId) {
+            // Two sessions can point at one chat (an explicit-id request continues a chat the proxy created). The
+            // evict handler deletes the chat upstream, so an expiring record must not take a chat with it that a
+            // fresher session is still using.
+            if (this._chatTrackedElsewhere(session)) return;
             try {
                 this.onEvict(session, reason);
             } catch { /* ignore cleanup callback errors */ }
@@ -722,38 +766,90 @@ export class SessionStore {
                 }
             }
             // NOTE: this fallback trusts the client-supplied chatId + parentId and does NOT verify that
-            // messages[0..baseN) matches what Qwen holds in that chat (there is no session to compare
-            // with, e.g. after a restart). Only the tail after the last assistant message is sent.
-            if (matched && verifyAssistantText) {
+            // messages[0..baseN) matches what Qwen holds in that chat unless a session for it is known (there is no
+            // session to compare with after a restart). Only what follows the last assistant message is sent.
+            let link = null; // how this request extends the session we know (null: unrelated / unverifiable)
+            // A session for this chat under a DIFFERENT context (the model or the tools changed) cannot be continued, but
+            // it is still the only record of what the chat holds: the history check must not be skipped just because the
+            // lookup is scoped to the current model (a model switch + an edited history would silently keep the old turns).
+            const other = matched ? null : this._findByChatId(resolvedChatId, { ctx: null, now });
+            const ref = matched || other;
+            if (ref && (verifyAssistantText || verifyExplicitHistory || (matched && matched.responseId === resolvedParentId))) {
                 // Leading system messages are skipped on both sides: a system prompt that changes every turn (date,
                 // environment) is rebuilt per request and must not look like an edited history.
                 const lead = countLeadingSystem(messages);
                 const tailC = hashes.slice(lead);
-                const tailR = matched.hashes.slice(lead);
+                const tailR = ref.hashes.slice(lead);
                 const lcpM = lead + commonPrefix(tailC, tailR);
-                const editedM = fpMismatchAt(fps, matched.fps, lcpM);
                 const lastAsstM = findLastAssistantIndex(messages);
                 // We know this chat. The tail-only fallback below trusts the ids: right for a client that only sends new
                 // input (or a window of its recent turns), wrong for one that carries the history from its start after
                 // changing it (the chat keeps the old turns). Message COUNT is not evidence: a history that was edited and
                 // then cut short is shorter than what the chat holds. The content tells them apart:
                 //   - no assistant message at all: the client sent only new input, the ids are authoritative;
-                //   - its first message sits later in the recorded history (position > 0): a window of recent turns,
-                //     older ones were trimmed on purpose, the ids are authoritative;
+                //   - a window of recent turns (its first message sits later in the recorded history, position > 0):
+                //     older ones were trimmed on purpose, the ids are authoritative - but ONLY while every message of
+                //     the window repeats what the chat holds, at the corresponding position, hash and assistant text;
                 //   - otherwise it carries earlier turns from the start: up to its last assistant they must match what
                 //     the chat holds, no more and no fewer (fewer = it dropped turns the chat still contains).
-                const isWindow = tailC.length > 0 && tailR.indexOf(tailC[0]) > 0;
+                const win = alignHistoryWindow(tailC, tailR, fps.slice(lead), ref.fps.slice(lead));
+                const isWindow = win.kind !== 'none';
                 const carriesHistory = lastAsstM >= 0 && !isWindow;
                 const diverged = carriesHistory
-                    && (lcpM < Math.min(lastAsstM + 1, matched.hashes.length) || lastAsstM + 1 < matched.hashes.length);
-                if (editedM >= 0 || (verifyExplicitHistory && diverged)) {
+                    && (lcpM < Math.min(lastAsstM + 1, ref.hashes.length) || lastAsstM + 1 < ref.hashes.length);
+                // The two checks are independent switches: an edited assistant TEXT (SESSION_VERIFY_ASSISTANT_TEXT) and
+                // a history whose messages no longer match (SESSION_VERIFY_EXPLICIT_HISTORY).
+                let editedM = -1;
+                if (verifyAssistantText) {
+                    if (win.kind === 'assistant_edited') editedM = lead + win.at;
+                    else if (!isWindow) editedM = fpMismatchAt(fps, ref.fps, lcpM);
+                }
+                const historyChanged = verifyExplicitHistory && lastAsstM >= 0 && (diverged || win.kind === 'diverged');
+                if (editedM >= 0 || historyChanged) {
                     return makeNew(editedM >= 0 ? 'assistant_edited' : 'explicit_history_diverged', {
-                        diag: { lcp: lcpM, recorded: matched.hashes.length, resent: lastAsstM + 1, assistantEditedAt: editedM >= 0 ? editedM : null }
+                        diag: {
+                            lcp: lcpM,
+                            recorded: ref.hashes.length,
+                            resent: lastAsstM + 1,
+                            window: isWindow ? win.kind : null,
+                            assistantEditedAt: editedM >= 0 ? editedM : null,
+                            otherContext: !matched
+                        }
                     });
+                }
+                if (matched && matched.responseId === resolvedParentId) {
+                    // The ids point at the head of the session we hold: keep that session linked, so this turn extends
+                    // it instead of leaving a second record for the same chat behind.
+                    if (win.kind === 'aligned' || win.kind === 'assistant_edited') link = { consumed: win.overlap };
+                    else if (win.kind === 'none' && lastAsstM < 0 && lcpM === lead) link = { consumed: 0 };
                 }
             }
             const lastAsstIdx = findLastAssistantIndex(messages);
-            const baseN = lastAsstIdx >= 0 ? lastAsstIdx + 1 : 0;
+            let baseN = lastAsstIdx >= 0 ? lastAsstIdx + 1 : 0;
+            if (link) {
+                const lead = countLeadingSystem(messages);
+                const from = lead + link.consumed; // first client message the session has not seen
+                if (from < messages.length && isValidDelta(messages.slice(from), deltaOpts)) {
+                    return {
+                        kind: 'continue',
+                        reason: 'explicit_parent_id',
+                        chatId: resolvedChatId,
+                        parentId: resolvedParentId,
+                        baseN: link.consumed === 0 ? 0 : from,
+                        recordedBase: matched.hashes.length,
+                        session: matched,
+                        hashes: [...matched.hashes, ...hashes.slice(from)],
+                        fps: [...matched.fps, ...fps.slice(from)],
+                        ctx,
+                        convId: normConvId || matched.convId,
+                        clientKey,
+                        hasFullHistory: true,
+                        precreatedChat: false,
+                        explicitMode: true,
+                        linked: true
+                    };
+                }
+            }
             if (isValidDelta(messages.slice(baseN))) {
                 return {
                     kind: 'continue',
@@ -822,6 +918,34 @@ export class SessionStore {
                             };
                         }
                     }
+                }
+            }
+            if (matched && matched.responseId) {
+                // The store KNOWS this chat (it has answered in it) and the request carries nothing of its history: only
+                // new user message(s). That is a delta on top of the recorded head, not an empty chat. A history that
+                // starts like the recorded one (retry of an earlier turn) is a rewind, handled above.
+                const lead = countLeadingSystem(messages);
+                const rest = messages.slice(lead);
+                if (rest.length > 0 && rest.every(m => normalizeRole(m) === 'user')
+                    && commonPrefix(hashes.slice(lead), matched.hashes.slice(lead)) === 0) {
+                    return {
+                        kind: 'continue',
+                        reason: 'explicit_chat_delta',
+                        chatId: matched.chatId,
+                        parentId: matched.responseId,
+                        baseN: 0,
+                        recordedBase: matched.hashes.length,
+                        session: matched,
+                        hashes: [...matched.hashes, ...hashes.slice(lead)],
+                        fps: [...matched.fps, ...fps.slice(lead)],
+                        ctx,
+                        convId: normConvId || matched.convId,
+                        clientKey,
+                        hasFullHistory: true,
+                        precreatedChat: false,
+                        explicitMode: true,
+                        linked: true
+                    };
                 }
             }
             if (!hasPriorHistoryTurns(messages)) {
@@ -982,6 +1106,18 @@ export class SessionStore {
             : null;
 
         if (plan.kind === 'new' || !cur || switchedChat) {
+            // The same Qwen chat may already be tracked by an older record (an explicit chat/parent id request whose
+            // plan carried no session, or a client-owned chat the proxy created earlier). Adopt it instead of leaving
+            // two records for one chat: the stale one would later expire alone and its eviction would delete a chat
+            // that this fresher session is using. Ownership flags are kept (any record that owns the chat).
+            let inheritedProxyCreated = false;
+            let inheritedExplicit = false;
+            for (const [sid, old] of [...this.pool.entries()]) {
+                if (old.chatId !== cid || old.inFlight) continue;
+                this.pool.delete(sid);
+                inheritedProxyCreated = inheritedProxyCreated || Boolean(old.proxyCreated);
+                inheritedExplicit = inheritedExplicit || Boolean(old.hadExplicitChatId);
+            }
             const session = {
                 sid: crypto.randomUUID().slice(0, 8),
                 chatId: cid,
@@ -996,17 +1132,20 @@ export class SessionStore {
                 createdAt: now,
                 lastUsedAt: now,
                 inFlight: false,
-                proxyCreated: Boolean(proxyCreated),
-                hadExplicitChatId: Boolean(hadExplicitChatId)
+                proxyCreated: Boolean(proxyCreated) || inheritedProxyCreated,
+                hadExplicitChatId: Boolean(hadExplicitChatId) || inheritedExplicit
             };
             this._put(session);
             return { committed: true, session, kind: 'new', chatId: cid, responseId: rid };
         }
 
-        // Continuing or forking on the same session & chatId: record checkpoint before this turn.
-        if (plan.baseN >= 1 && plan.parentId) {
-            const ck = { n: plan.baseN, parent: plan.parentId };
-            cur.checkpoints = cur.checkpoints.filter(c => c.n < plan.baseN).concat([ck]).slice(-MAX_CHECKPOINTS);
+        // Continuing or forking on the same session & chatId: record checkpoint before this turn. `recordedBase` is
+        // the length of the history the session held BEFORE this turn when the request only carried a delta
+        // (baseN indexes the client's messages, not the recorded ones).
+        const ckN = Number.isInteger(plan.recordedBase) ? plan.recordedBase : plan.baseN;
+        if (ckN >= 1 && plan.parentId) {
+            const ck = { n: ckN, parent: plan.parentId };
+            cur.checkpoints = cur.checkpoints.filter(c => c.n < ckN).concat([ck]).slice(-MAX_CHECKPOINTS);
         }
         cur.hashes = newHashes;
         cur.fps = newFps;

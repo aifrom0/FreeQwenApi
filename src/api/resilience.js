@@ -336,6 +336,66 @@ export function nonStreamErrorBody(result = {}) {
     };
 }
 
+/**
+ * HTTP status + JSON body for a failed image/video request. Same status / error-type mapping as chat completions
+ * (a 429 quota limit stays a 429 `rate_limit_error`, context overflow stays a 400), on top of the endpoints' legacy
+ * `{ error: <label>, message, details }` shape so existing clients keep working.
+ */
+export function mediaErrorBody(result = {}, label = 'Request failed') {
+    const status = errorResponseStatus(result);
+    const code = errorCodeForResult(result);
+    return {
+        status,
+        body: {
+            error: label,
+            message: result?.error || 'Request failed',
+            type: errorTypeForResult(result),
+            ...(code ? { code } : {}),
+            ...(status !== 500 ? { status } : {}),
+            ...(result?.quotaLimited ? { quota_limited: true } : {}),
+            ...(result?.details !== undefined ? { details: result.details } : {}),
+            ...(result?.task_id ? { task_id: result.task_id } : {})
+        }
+    };
+}
+
+/**
+ * The image URL of a Qwen Chat image reply. `extracted` is what the media extractor found; the message text only counts
+ * when it IS a URL - a refusal such as "sorry, I cannot generate this image" is not an image.
+ */
+export function pickImageUrl(extracted, content) {
+    const isUrl = (v) => typeof v === 'string' && (/^https?:\/\/\S+$/i.test(v.trim()) || /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$/i.test(v.trim()));
+    if (isUrl(extracted)) return extracted.trim();
+    if (isUrl(content)) return content.trim();
+    return null;
+}
+
+/**
+ * A "successful" completion that carries nothing: no text and no tool call (native, parsed or normalized).
+ * Handing that to the client yields an empty assistant message, and an agent loop stops without a word.
+ */
+export function isEmptyAnswer(data) {
+    if (!data || typeof data !== 'object') return false;
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) return false;
+    if (Array.isArray(content) && content.length > 0) return false;
+    for (const key of ['native_tool_calls', 'tool_calls_normalized', 'tool_calls']) {
+        if (Array.isArray(data[key]) && data[key].length > 0) return false;
+    }
+    if (Array.isArray(data.choices?.[0]?.message?.tool_calls) && data.choices[0].message.tool_calls.length > 0) return false;
+    return true;
+}
+
+/** OpenAI finish_reason for a text answer: a token-limit cut stays "length", everything else is "stop". */
+export function normalizeFinishReason(raw) {
+    return raw === 'length' || raw === 'max_tokens' ? 'length' : 'stop';
+}
+
+/** finish_reason of the final streaming chunk for a finished (non-tool-call) completion result. */
+export function finishReasonFor(result) {
+    return normalizeFinishReason(result?.choices?.[0]?.finish_reason);
+}
+
 /** Suppress onReasoning on retries after reasoning chunks have already streamed. */
 export function applyRetryReasoningSuppression(options = {}, response = {}) {
     return response?.hasStreamedReasoning ? { ...options, onReasoning: null } : options;
@@ -363,8 +423,39 @@ export function chatIdSurvivesCleanup(result, { autoDeleteAll = false, deleteFai
     if (!result?.chatId) return false;
     if (isMeta || keepChat) return true;
     const failed = Boolean(result?.error) || !Array.isArray(result?.choices) || result.choices.length === 0;
-    const shouldDelete = Boolean(autoDeleteAll) || (Boolean(deleteFailed) && failed);
-    return !shouldDelete;
+    return !shouldDeleteChat({ autoDeleteAll, deleteFailed, failed });
+}
+
+/**
+ * Decide, in one place, whether a finished chat may be deleted: the cleanup policy
+ * (AUTO_DELETE_CHATS=all|failed|off). The post-request cleanup, the idle-eviction handler and the fresh-chat
+ * retry all ask this, so a configuration that keeps chats keeps them everywhere.
+ */
+export function shouldDeleteChat({ autoDeleteAll = false, deleteFailed = false, failed = false } = {}) {
+    return Boolean(autoDeleteAll) || (Boolean(deleteFailed) && Boolean(failed));
+}
+
+/**
+ * Choices for a non-stream completion whose text was cleaned (tool-call fences removed, hallucinated tool
+ * results dropped): the client must see exactly the text the session commits and the history stores.
+ * The first choice keeps every other field (role, finish_reason, ...) and gets the cleaned content.
+ */
+export function cleanedCompletionChoices(result, finalContent, finalReasoning = '') {
+    const choices = Array.isArray(result?.choices) && result.choices.length > 0 ? result.choices : null;
+    if (!choices) {
+        return [{
+            index: 0,
+            message: {
+                role: 'assistant',
+                content: finalContent,
+                ...(finalReasoning ? { reasoning_content: finalReasoning } : {})
+            },
+            finish_reason: 'stop'
+        }];
+    }
+    return choices.map((choice, i) => (i === 0
+        ? { ...choice, message: { ...(choice?.message || {}), role: choice?.message?.role || 'assistant', content: finalContent } }
+        : choice));
 }
 
 /**

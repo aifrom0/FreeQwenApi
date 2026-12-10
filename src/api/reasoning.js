@@ -172,7 +172,8 @@ export function createSsePhaseState() {
         sawCompletion: false,
         needPhaseSeparator: false,
         hasContent: false,
-        endsWithNewline: false
+        endsWithNewline: false,
+        finishReason: null
     };
 }
 
@@ -207,6 +208,7 @@ export function applySseChoicePhase(state, choice, { content = '', reasoning = '
     }
     if (choice?.finish_reason) {
         state.sawCompletion = true;
+        state.finishReason = choice.finish_reason;
         if (state.hasContent) state.needPhaseSeparator = true;
     }
     return emittedContent;

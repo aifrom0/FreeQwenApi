@@ -2,12 +2,14 @@ import { getBrowserContext, ensureBrowserConnection } from '../browser/browser.j
 import { saveAuthToken } from '../browser/session.js';
 import { logInfo, logError, logWarn } from '../logger/index.js';
 import { getAuthToken, extractAuthToken, pagePool, loadBaxiaHeaders, resolveAuthToken, recoverBrowserToken } from './chat.js';
+import { forwardAbortToBrowserFetch } from './resilience.js';
 import { decodeTokenInfo, isUnauthorizedResult } from './authRecovery.js';
 import { splitStatelessHistoryTurns } from './toolCalls.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { STS_TOKEN_API_URL, OSS_SDK_URL, UPLOADS_DIR } from '../config.js';
+import { MIME_EXTENSIONS, EXTENSION_MIMES, attachmentFromPart } from './attachmentParts.js';
 
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'];
 const DOCUMENT_EXTENSIONS = ['.pdf', '.doc', '.docx', '.txt'];
@@ -15,21 +17,6 @@ const DEFAULT_FILE_TYPE = 'file';
 const IMAGE_FILE_TYPE = 'image';
 const DOCUMENT_FILE_TYPE = 'document';
 
-const MIME_EXTENSIONS = {
-    'image/png': '.png',
-    'image/jpeg': '.jpg',
-    'image/jpg': '.jpg',
-    'image/gif': '.gif',
-    'image/webp': '.webp',
-    'image/bmp': '.bmp',
-    'application/pdf': '.pdf',
-    'text/plain': '.txt',
-    'application/msword': '.doc',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx'
-};
-const EXTENSION_MIMES = Object.fromEntries(
-    Object.entries(MIME_EXTENSIONS).map(([mime, ext]) => [ext, mime])
-);
 const DATA_URL_RE = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/;
 const UPLOAD_CACHE_MAX = 200;
 const UPLOAD_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -48,27 +35,6 @@ function mimeFromUrl(url) {
     } catch {
         return null;
     }
-}
-
-function attachmentFromPart(part) {
-    if (!part || typeof part !== 'object') return null;
-    if (part.type === 'image_url') {
-        const source = typeof part.image_url === 'string' ? part.image_url : (part.image_url?.url || null);
-        return source ? { kind: 'image', source, filename: null, mime: null } : null;
-    }
-    if (part.type === 'image') {
-        const source = part.image || part.url || part.file;
-        return typeof source === 'string' ? { kind: 'image', source, filename: null, mime: null } : null;
-    }
-    if (part.type === 'file' || part.type === 'input_file') {
-        const fileObj = (part.file && typeof part.file === 'object') ? part.file : part;
-        const rawSource = fileObj.file_data || fileObj.data || fileObj.url || fileObj.file_url
-            || (typeof part.file === 'string' && (part.file.startsWith('data:') || /^https?:\/\//i.test(part.file)) ? part.file : null);
-        const filename = fileObj.filename || fileObj.name || part.filename || part.name || 'document.pdf';
-        const mime = fileObj.mime_type || fileObj.content_type || EXTENSION_MIMES[path.extname(filename).toLowerCase()] || 'application/pdf';
-        return rawSource ? { kind: 'file', source: rawSource, filename, mime } : null;
-    }
-    return null;
 }
 
 export async function attachmentSourceToBuffer(source, fallbackMime = 'image/png', fallbackName = '', { signal = null } = {}) {
@@ -231,9 +197,9 @@ async function uploadAttachmentSource({ source, kind = 'image', filename: hintNa
     try {
         fs.writeFileSync(tempPath, buffer);
         logInfo(`[attachment] Uploading ${filename} (${buffer.length} bytes, ${mime}, type=${stsFileType})`);
-        const stsData = await getStsToken({ filename, filesize: String(buffer.length), filetype: stsFileType }, tokenObj);
+        const stsData = await getStsToken({ filename, filesize: String(buffer.length), filetype: stsFileType }, tokenObj, { signal });
         signal?.throwIfAborted();
-        const uploaded = await uploadFile(tempPath, stsData);
+        const uploaded = await uploadFile(tempPath, stsData, { signal });
         const fileObj = buildQwenAttachmentFile(stsData, uploaded, { filename, size: buffer.length, mime, lastModified, kind }, activeToken);
         setCachedAttachment(cacheKey, fileObj);
         return fileObj;
@@ -275,13 +241,23 @@ function collapseImageMessageContent(content) {
 //   tool-calling requests), ALL user turns' attachments are collected so
 //   earlier images/files do not disappear on turn 2+.
 export function collectImageParts(messages, { includeHistory = false } = {}) {
-    const result = { currentParts: [], touchedMessages: new Set(), currentMessage: null };
+    const result = { currentParts: [], touchedMessages: new Set(), currentMessage: null, currentMessages: new Set(), answered: false };
     if (!Array.isArray(messages)) return result;
 
     const userMessages = messages.filter(msg => msg && msg.role === 'user');
     if (!userMessages.length) return result;
     const currentMessage = userMessages[userMessages.length - 1];
     result.currentMessage = currentMessage;
+
+    // The current turn is every user message the assistant has not answered yet, not just the last one:
+    // [user + broken image, user "analyse the image"] is ONE unanswered turn. When nothing is unanswered
+    // (an agent tool loop: assistant tool_calls came after the last user message) the last user message is
+    // still "current" but already answered.
+    let lastAssistant = -1;
+    messages.forEach((m, i) => { if (m && m.role === 'assistant') lastAssistant = i; });
+    const unanswered = userMessages.filter(m => messages.indexOf(m) > lastAssistant);
+    result.answered = unanswered.length === 0;
+    const currentMessages = result.currentMessages = new Set(result.answered ? [currentMessage] : unanswered);
 
     const seenBySource = new Map();
     for (const msg of userMessages) {
@@ -305,22 +281,23 @@ export function collectImageParts(messages, { includeHistory = false } = {}) {
                 }
             };
 
-            if (msg !== currentMessage) {
+            const isCurrent = currentMessages.has(msg);
+            if (!isCurrent) {
                 replace(placeholder);
                 if (!includeHistory) continue;
             }
             const existing = seenBySource.get(attachment.source);
             if (existing) {
                 // Avoid uploading identical attachments multiple times in one request.
-                if (msg === currentMessage && existing.msg !== currentMessage) {
+                if (isCurrent && !currentMessages.has(existing.msg)) {
                     // Promote ownership to currentMessage: if a previously failed
                     // attachment is re-sent in the current turn with includeHistory:true,
                     // failures must be treated as current-turn errors (with placeholder)
                     // rather than silently spliced out of currentMessage.
-                    existing.msg = currentMessage;
+                    existing.msg = msg;
                     existing.part = part;
                     existing.placeholderNode = null;
-                } else if (msg === currentMessage) {
+                } else if (isCurrent) {
                     const index = msg.content.indexOf(part);
                     if (index !== -1) msg.content.splice(index, 1);
                 }
@@ -355,7 +332,7 @@ function describeAttachment({ source, kind, filename }, ordinal) {
 export async function prepareOpenAIImages(messages, { includeHistory = false, tokenObj = null, signal = null } = {}) {
     if (!Array.isArray(messages)) return { files: [], fileEntries: [], error: null, tokenObj: null };
 
-    const { currentParts, touchedMessages, currentMessage } = collectImageParts(messages, { includeHistory });
+    const { currentParts, touchedMessages, currentMessage, currentMessages, answered } = collectImageParts(messages, { includeHistory });
     if (!touchedMessages.size) return { files: [], fileEntries: [], error: null, tokenObj: null };
 
     let resolvedTokenObj = tokenObj;
@@ -376,7 +353,7 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
         if (signal?.aborted) return aborted();
         const { msg, part, kind, placeholderNode } = item;
         const msgIndex = messages.indexOf(msg);
-        const isCurrentTurn = msg === currentMessage;
+        const isCurrentTurn = currentMessages.has(msg);
         if (isCurrentTurn) currentTurnCount++;
         try {
             const uploadedFile = await uploadAttachmentSource(item, resolvedTokenObj, signal);
@@ -410,7 +387,6 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
     // 404 image must not freeze the conversation), and so does a turn that was
     // already answered: an agent tool loop resends it on every step, and a URL that
     // expired meanwhile must not end the loop.
-    const answered = messages.slice(messages.indexOf(currentMessage) + 1).some(m => m?.role === 'assistant');
     if (currentTurnErrors.length && !answered) {
         const error = `Attachment upload failed (${currentTurnErrors.length} of ${currentTurnCount}): ${currentTurnErrors.join('; ')}`;
         return { files: [], fileEntries: [], error, tokenObj: resolvedTokenObj };
@@ -418,7 +394,7 @@ export async function prepareOpenAIImages(messages, { includeHistory = false, to
     // A text-less attachment message still needs a prompt for Qwen to answer.
     for (const msg of touchedMessages) {
         if (!String(msg.content || '').trim()) {
-            msg.content = msg === currentMessage
+            msg.content = currentMessages.has(msg)
                 ? 'Please describe the attached content.'
                 : '[attachment]';
         }
@@ -503,7 +479,14 @@ async function validateAuthToken(browserContext, tokenObj = null) {
     return token;
 }
 
-export async function getStsToken(fileInfo, tokenObj = null) {
+function newAbortId(prefix) {
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// `signal` (client Stop) reaches the fetch running inside the tab, so the tab is released as soon as the client
+// leaves instead of when Qwen answers.
+export async function getStsToken(fileInfo, tokenObj = null, { signal = null } = {}) {
+    signal?.throwIfAborted();
     const browserContext = await validateBrowserContext();
     let token = await validateAuthToken(browserContext, tokenObj);
     logInfo(`Requesting STS token for file: ${fileInfo.filename}`);
@@ -512,14 +495,24 @@ export async function getStsToken(fileInfo, tokenObj = null) {
     // its short-lived token. Give it exactly one retry with a fresh token.
     for (let attempt = 0; attempt < 2; attempt++) {
         let page = null;
+        let disposeAbort = () => {};
         try {
+            signal?.throwIfAborted();
             page = await pagePool.getPage(browserContext);
+            signal?.throwIfAborted();
+            const abortId = signal ? newAbortId('sts') : null;
+            disposeAbort = forwardAbortToBrowserFetch(page, abortId, signal);
             // The real UI sends the full Baxia header set (Version/source/Timezone/
             // bx-*) on every /api/v2 request. Sending only Authorization makes WAF
             // serve a captcha challenge, which navigates the tab and kills the
             // evaluate context. Mirror the UI header set exactly.
             const extraHeaders = loadBaxiaHeaders() || {};
             const result = await page.evaluate(async (data) => {
+                const abortCtl = new AbortController();
+                if (data.abortId) {
+                    window.__proxyAborts = window.__proxyAborts || {};
+                    window.__proxyAborts[data.abortId] = abortCtl;
+                }
                 try {
                     const headers = { ...data.extraHeaders, 'Authorization': `Bearer ${data.token}` };
                     headers['X-Request-Id'] = crypto.randomUUID
@@ -528,7 +521,8 @@ export async function getStsToken(fileInfo, tokenObj = null) {
                     const response = await fetch(data.apiUrl, {
                         method: 'POST',
                         headers,
-                        body: JSON.stringify(data.fileInfo)
+                        body: JSON.stringify(data.fileInfo),
+                        signal: abortCtl.signal
                     });
                     if (response.ok) {
                         const text = await response.text();
@@ -537,7 +531,9 @@ export async function getStsToken(fileInfo, tokenObj = null) {
                     }
                     return { success: false, status: response.status, statusText: response.statusText, errorBody: await response.text() };
                 } catch (error) { return { success: false, error: error.toString() }; }
-            }, { apiUrl: STS_TOKEN_API_URL, token, fileInfo, extraHeaders });
+                finally { if (data.abortId && window.__proxyAborts) delete window.__proxyAborts[data.abortId]; }
+            }, { apiUrl: STS_TOKEN_API_URL, token, fileInfo, extraHeaders, abortId });
+            signal?.throwIfAborted();
 
             const body = result.success ? (result.data || {}) : null;
             if (result.success && body.success !== false) {
@@ -574,16 +570,19 @@ export async function getStsToken(fileInfo, tokenObj = null) {
             logError(`Error getting STS token: status=${result.status}, error=${result.errorBody || result.error}`);
             throw new Error(`Error getting STS token: ${result.statusText || result.error}`);
         } catch (error) {
+            if (signal?.aborted) throw error.name === 'AbortError' ? error : (signal.reason ?? error);
             logError(`Error getting STS token: ${error.message}`, error);
             throw error;
         } finally {
+            disposeAbort();
             if (page) { try { pagePool.releasePage(page); } catch (e) { logError('Error returning page to pool', e); } }
         }
     }
     throw new Error('Error getting STS token: authentication refresh failed');
 }
 
-export async function uploadFile(filePath, stsData) {
+export async function uploadFile(filePath, stsData, { signal = null } = {}) {
+    signal?.throwIfAborted();
     const browserContext = await validateBrowserContext();
     logInfo(`Starting file upload: ${filePath}`);
 
@@ -601,21 +600,38 @@ export async function uploadFile(filePath, stsData) {
     logInfo(`[OSS] File size: ${fileBuffer.length} bytes`);
 
     let page = null;
+    let disposeAbort = () => {};
     try {
         page = await pagePool.getPage(browserContext);
+        signal?.throwIfAborted();
+        const abortId = signal ? newAbortId('oss') : null;
+        disposeAbort = forwardAbortToBrowserFetch(page, abortId, signal);
         const result = await page.evaluate(async (data) => {
+            const abortCtl = new AbortController();
+            if (data.abortId) {
+                window.__proxyAborts = window.__proxyAborts || {};
+                window.__proxyAborts[data.abortId] = abortCtl;
+            }
+            let client = null;
+            // Settles the moment the client leaves: the SDK's put() takes no signal, so race it.
+            const aborted = new Promise((_, reject) => {
+                abortCtl.signal.addEventListener('abort', () => {
+                    try { client && client.cancel && client.cancel(); } catch { /* nothing to cancel */ }
+                    reject(new Error('aborted'));
+                }, { once: true });
+            });
             try {
                 if (typeof window.OSS === 'undefined') {
-                    await new Promise((resolve, reject) => {
+                    await Promise.race([new Promise((resolve, reject) => {
                         const script = document.createElement('script');
                         script.src = data.ossSdkUrl;
                         script.onload = resolve;
                         script.onerror = reject;
                         document.head.appendChild(script);
-                    });
+                    }), aborted]);
                 }
                 const blob = new Blob([Uint8Array.from(atob(data.fileBase64), c => c.charCodeAt(0))]);
-                const client = new window.OSS({
+                client = new window.OSS({
                     region: data.stsData.region,
                     accessKeyId: data.stsData.access_key_id,
                     accessKeySecret: data.stsData.access_key_secret,
@@ -623,24 +639,29 @@ export async function uploadFile(filePath, stsData) {
                     bucket: data.stsData.bucketname,
                     secure: true
                 });
-                await client.put(data.stsData.file_path, blob);
+                await Promise.race([client.put(data.stsData.file_path, blob), aborted]);
                 return { success: true };
             } catch (error) { return { success: false, error: error.toString() }; }
+            finally { if (data.abortId && window.__proxyAborts) delete window.__proxyAborts[data.abortId]; }
         }, {
             fileBase64,
+            abortId,
             ossSdkUrl: OSS_SDK_URL,
             stsData: { region: stsData.region, bucketname: stsData.bucketname, file_path: stsData.file_path, access_key_id: stsData.access_key_id, access_key_secret: stsData.access_key_secret, security_token: stsData.security_token }
         });
 
+        signal?.throwIfAborted();
         if (result.success) {
             return { success: true, fileName: path.basename(filePath), url: stsData.file_url, fileId: stsData.file_id, filePath: stsData.file_path };
         }
         logError(`[OSS] Upload error: ${result.error}`);
         throw new Error(`OSS upload error: ${result.error}`);
     } catch (error) {
+        if (signal?.aborted) throw error.name === 'AbortError' ? error : (signal.reason ?? error);
         logError(`Error uploading file to OSS: ${error.message}`, error);
         throw error;
     } finally {
+        disposeAbort();
         if (page) { try { pagePool.releasePage(page); } catch (e) { logError('Error returning page to pool', e); } }
     }
 }

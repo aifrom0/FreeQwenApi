@@ -30,7 +30,7 @@ import {
     shouldRetryNetworkError, applyRetryReasoningSuppression, resolveChatOwnership,
     isStaleWafPunishFrameUrl, advanceCaptchaSignalDebounce, isCaptchaChallengeBodyText,
     isWafRejectionResponse, shouldRetryWafRejection, isCaptchaVisibleBox,
-    isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch,
+    isCaptchaNotifyThrottled, retryWouldDuplicateOutput, abortSignalPromise, forwardAbortToBrowserFetch, shouldDeleteChat, normalizeFinishReason, isEmptyAnswer,
     isStaleChatOrParentError, isWeakStaleChatSignal, hasSseProgress
 } from './resilience.js';
 import { sendDesktopNotification } from '../utils/notify.js';
@@ -43,7 +43,7 @@ import {
     DEFAULT_MODEL, MAX_RETRY_COUNT,
     TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL,
     CAPTCHA_POLL_INTERVAL_MS, CAPTCHA_WAIT_TIMEOUT_MS, CAPTCHA_NOTIFY_COOLDOWN_MS,
-    CAPTCHA_WAIT_NONSTREAM_MS, TOOL_SOFT_NUDGE
+    CAPTCHA_WAIT_NONSTREAM_MS, TOOL_SOFT_NUDGE, AUTO_DELETE_CHATS, DELETE_FAILED_CHATS
 } from '../config.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -503,21 +503,43 @@ export const pagePool = {
 
 // --- Task polling ----------------------------------------------------------
 
-export async function pollTaskStatus(taskId, page, token, maxAttempts = TASK_POLL_MAX_ATTEMPTS, interval = TASK_POLL_INTERVAL) {
+const POLL_ABORTED = Object.freeze({ success: false, status: 'aborted', aborted: true, error: 'Client disconnected' });
+
+// Sleeps `ms`, but wakes up the moment the client leaves.
+function abortableDelay(ms, signal) {
+    if (!signal) return delay(ms);
+    return new Promise((resolve) => {
+        if (signal.aborted) return resolve();
+        const timer = setTimeout(done, ms);
+        function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
+        signal.addEventListener('abort', done, { once: true });
+    });
+}
+
+export async function pollTaskStatus(taskId, page, token, maxAttempts = TASK_POLL_MAX_ATTEMPTS, interval = TASK_POLL_INTERVAL, { signal = null } = {}) {
     logInfo(`Starting task status polling: ${taskId}`);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (signal?.aborted) return { ...POLL_ABORTED };
+        const abortId = signal ? `poll-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` : null;
+        const disposeAbort = forwardAbortToBrowserFetch(page, abortId, signal);
         try {
             const statusUrl = `${TASK_STATUS_URL}/${taskId}`;
 
             const result = await page.evaluate(async (data) => {
+                const abortCtl = new AbortController();
+                if (data.abortId) {
+                    window.__proxyAborts = window.__proxyAborts || {};
+                    window.__proxyAborts[data.abortId] = abortCtl;
+                }
                 try {
                     const response = await fetch(data.url, {
                         method: 'GET',
                         headers: {
                             'Authorization': `Bearer ${data.token}`,
                             'Accept': 'application/json'
-                        }
+                        },
+                        signal: abortCtl.signal
                     });
                     if (!response.ok) {
                         return { success: false, status: response.status, error: await response.text() };
@@ -525,12 +547,15 @@ export async function pollTaskStatus(taskId, page, token, maxAttempts = TASK_POL
                     return { success: true, data: await response.json() };
                 } catch (e) {
                     return { success: false, error: e.toString() };
+                } finally {
+                    if (data.abortId && window.__proxyAborts) delete window.__proxyAborts[data.abortId];
                 }
-            }, { url: statusUrl, token });
+            }, { url: statusUrl, token, abortId });
+            if (signal?.aborted) return { ...POLL_ABORTED };
 
             if (!result.success) {
                 logWarn(`Error checking status (attempt ${attempt}/${maxAttempts}): ${result.error}`);
-                if (attempt < maxAttempts) await delay(interval);
+                if (attempt < maxAttempts) await abortableDelay(interval, signal);
                 continue;
             }
 
@@ -548,12 +573,16 @@ export async function pollTaskStatus(taskId, page, token, maxAttempts = TASK_POL
                 return { success: false, status: 'failed', error: taskData.error || taskData.message || 'Task failed with error', data: taskData };
             }
 
-            if (attempt < maxAttempts) await delay(interval);
+            if (attempt < maxAttempts) await abortableDelay(interval, signal);
         } catch (error) {
+            if (signal?.aborted) return { ...POLL_ABORTED };
             logError(`Error polling task (attempt ${attempt}/${maxAttempts})`, error);
-            if (attempt < maxAttempts) await delay(interval);
+            if (attempt < maxAttempts) await abortableDelay(interval, signal);
+        } finally {
+            disposeAbort();
         }
     }
+    if (signal?.aborted) return { ...POLL_ABORTED };
 
     logError(`Polling limit reached (${maxAttempts}) for task ${taskId}`);
     return { success: false, status: 'timeout', error: 'Task polling timeout exceeded' };
@@ -722,7 +751,29 @@ function validateAndPrepareMessage(message) {
 // Qwen rotates the short-lived access token in localStorage roughly every
 // 15 minutes. A fresh automation tab can be served a stale/long-lived token,
 // so always prefer the token from the existing human Qwen tab.
-async function readTokenFromQwenTab(browserContext, { includeOwned = false } = {}) {
+// A tab whose main thread is stuck (e.g. after Stop, while its request is still pending) never answers evaluate():
+// without a bound it blocks the read of every healthy tab behind it, and the token never refreshes.
+const TAB_TOKEN_READ_TIMEOUT_MS = 1500;
+
+async function readTokenFromPage(page, timeoutMs = TAB_TOKEN_READ_TIMEOUT_MS) {
+    let timer = null;
+    try {
+        return await Promise.race([
+            page.evaluate(() => localStorage.getItem('token')),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); })
+        ]).then((token) => {
+            if (token === undefined) logWarn(`Qwen tab did not answer within ${timeoutMs}ms; skipping it for the token read`);
+            return token || null;
+        });
+    } catch (e) {
+        logWarn(`Could not read token from tab: ${e.message?.substring(0, 80)}`);
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function readTokenFromQwenTab(browserContext, { includeOwned = false, timeoutMs = TAB_TOKEN_READ_TIMEOUT_MS } = {}) {
     try {
         const base = getBrowserContext() || browserContext;
         const browser = (base && typeof base.browser === 'function') ? base.browser() : null;
@@ -741,15 +792,14 @@ async function readTokenFromQwenTab(browserContext, { includeOwned = false } = {
         });
         candidates.sort((a, b) => Number(b.url().includes('/c/')) - Number(a.url().includes('/c/')));
 
-        for (const page of candidates) {
-            try {
-                const token = await page.evaluate(() => localStorage.getItem('token'));
-                if (token) {
-                    logDebug('Fresh token read from Qwen tab');
-                    return token;
-                }
-            } catch (e) {
-                logWarn(`Could not read token from tab: ${e.message?.substring(0, 80)}`);
+        // Ask every tab at once, each with its own deadline, then take the first answer in preference order: one hung tab
+        // costs at most `timeoutMs` in total instead of blocking the healthy ones queued behind it.
+        const reads = candidates.map(page => readTokenFromPage(page, timeoutMs));
+        for (const read of reads) {
+            const token = await read;
+            if (token) {
+                logDebug('Fresh token read from Qwen tab');
+                return token;
             }
         }
     } catch (e) {
@@ -1287,7 +1337,9 @@ export async function executeApiRequestWithNodeStreaming(apiUrl, payload, token,
                     content: fullContent,
                     ...(fullReasoning ? { reasoning_content: fullReasoning } : {})
                 },
-                finish_reason: 'stop'
+                // An answer Qwen cut at its token limit stays "length": reporting "stop" would make a client treat a
+                // truncated reply (and a half-written file or tool call) as complete.
+                finish_reason: normalizeFinishReason(phaseState.finishReason)
             }],
             usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
             response_id: responseId,
@@ -1719,7 +1771,8 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                 sawCompletion: false,
                 needPhaseSeparator: false,
                 hasContent: false,
-                endsWithNewline: false
+                endsWithNewline: false,
+                finishReason: null
             });
             const applyChoicePhase = (state, choice, opts = {}) => {
                 const delta = choice?.delta || choice?.message;
@@ -1752,6 +1805,7 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                 }
                 if (choice?.finish_reason) {
                     state.sawCompletion = true;
+                    state.finishReason = choice.finish_reason;
                     if (state.hasContent) state.needPhaseSeparator = true;
                 }
                 return emittedContent;
@@ -1949,7 +2003,8 @@ async function executeApiRequest(page, apiUrl, payload, token, onChunk = null, o
                             content: fullContent,
                             ...(fullReasoning ? { reasoning_content: fullReasoning } : {})
                         },
-                        finish_reason: 'stop'
+                        // Mirror of normalizeFinishReason (resilience.js): only a token-limit cut stays "length".
+                        finish_reason: (phaseState.finishReason === 'length' || phaseState.finishReason === 'max_tokens') ? 'length' : 'stop'
                     }],
                     usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
                     response_id: responseId,
@@ -2105,8 +2160,12 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
         // `chatCreatedHere` alone says whether this chat is the proxy's (a client-supplied chat, or the
         // chat of a continued session, enters sendMessage() with a chatId and is never flagged). `keepChat`
         // must NOT veto the delete: it is true for nearly every request and would orphan the chat that
-        // this retry is about to abandon.
-        if (chatId && options.chatCreatedHere) deleteChatV2(chatId).catch(() => {});
+        // this retry is about to abandon. The abandoned chat is a FAILED one: it goes through the same cleanup policy as
+        // every other delete (AUTO_DELETE_CHATS=off keeps it, =failed / =all remove it).
+        if (chatId && options.chatCreatedHere
+            && shouldDeleteChat({ autoDeleteAll: AUTO_DELETE_CHATS, deleteFailed: DELETE_FAILED_CHATS, failed: true })) {
+            deleteChatV2(chatId).catch(() => {});
+        }
         await delay(RETRY_DELAY);
         const input = await resolveFreshChatInput(retryOpts, message, files);
         if (options.signal?.aborted) return { error: 'Client disconnected', aborted: true, chatId };
@@ -2165,6 +2224,16 @@ async function handleApiError(response, tokenObj, message, model, chatId, parent
             return retryOnFreshChat();
         }
         return { error: 'Qwen is still generating the previous answer. Please retry shortly.', chatId };
+    }
+
+    // The stream ended cleanly but empty. Nothing reached the client, so one retry on a fresh chat is safe; after that
+    // the client gets a real error instead of a blank assistant turn.
+    if (response.emptyResponse) {
+        if (!retryWouldDuplicateOutput(response) && retryCount < Math.min(1, MAX_RETRY_COUNT)) {
+            logWarn('Empty response; retrying once on a fresh chat');
+            return retryOnFreshChat();
+        }
+        return { error: 'Qwen returned an empty response. Please retry.', status: 502, emptyResponse: true, chatId };
     }
 
     // Puppeteer cancelled a CDP call after protocolTimeout, or the Node fetch
@@ -2492,6 +2561,19 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             finalizeToolCallsInResponse(response, allowedToolNames, requiredToolParams, toolChoice);
         }
 
+        // Qwen occasionally ends the stream cleanly without a single token. Reporting that as success hands the client an
+        // empty assistant message (and an agent loop ends silently): treat it as a failed attempt instead.
+        if (response.success && !response.isTask && chatType === 't2t' && isEmptyAnswer(response.data)) {
+            logWarn(`[empty-response] Qwen finished without any text or tool call (model=${model}, chat=${chatId || 'n/a'})`);
+            response = {
+                success: false,
+                error: 'Qwen returned an empty response',
+                emptyResponse: true,
+                hasStreamedChunks: response.hasStreamedChunks,
+                hasStreamedReasoning: response.hasStreamedReasoning
+            };
+        }
+
         if (response.success && response.isTask) {
             logInfo('Response with task detected (video generation)');
             logRaw(JSON.stringify(response.data));
@@ -2524,10 +2606,16 @@ export async function sendMessage(message, model = DEFAULT_MODEL, chatId = null,
             }
 
             logInfo('Starting polling to get video...');
-            const taskResult = await pollTaskStatus(taskId, page, authToken);
+            const taskResult = await pollTaskStatus(taskId, page, authToken, TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL, { signal: options.signal });
 
             pagePool.releasePage(page);
             page = null;
+
+            if (taskResult.aborted) {
+                // The client left while the video was rendering: stop polling, keep the task id for a later status call.
+                logInfo(`Task ${taskId}: client disconnected, polling stopped`);
+                return { error: 'Client disconnected', aborted: true, chatId, task_id: taskId };
+            }
 
             if (taskResult.success && taskResult.status === 'completed') {
                 logInfo('Video successfully generated');
@@ -2670,7 +2758,8 @@ function extractVideoUrl(taskData) {
     return extractMediaUrl(taskData, 'video');
 }
 
-export async function pollQwenTaskStatus(taskId, waitForCompletion = false) {
+export async function pollQwenTaskStatus(taskId, waitForCompletion = false, { signal = null } = {}) {
+    if (signal?.aborted) return { error: 'Client disconnected', aborted: true, task_id: taskId };
     await ensureBrowserConnection();
     const browserContext = getBrowserContext();
     if (!browserContext) return { error: 'Browser is not initialized', task_id: taskId };
@@ -2682,8 +2771,9 @@ export async function pollQwenTaskStatus(taskId, waitForCompletion = false) {
     try {
         page = await pagePool.getPage(browserContext);
         const result = waitForCompletion
-            ? await pollTaskStatus(taskId, page, tokenObj.token)
-            : await pollTaskStatus(taskId, page, tokenObj.token, 1, 0);
+            ? await pollTaskStatus(taskId, page, tokenObj.token, TASK_POLL_MAX_ATTEMPTS, TASK_POLL_INTERVAL, { signal })
+            : await pollTaskStatus(taskId, page, tokenObj.token, 1, 0, { signal });
+        if (result.aborted) return { error: 'Client disconnected', aborted: true, task_id: taskId };
 
         const mediaUrl = extractMediaUrl(result.data || result, 'video') || extractMediaUrl(result.data || result, 'image');
         return {

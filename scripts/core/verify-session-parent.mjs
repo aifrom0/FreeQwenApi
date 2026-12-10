@@ -542,7 +542,7 @@ check('static wiring of the review fixes (routes.js / chat.js / index.js / confi
     assert.ok(routesSrc.includes('allowUnscoped: SESSION_ALLOW_UNSCOPED'));
     assert.ok(routesSrc.includes('sessionStore.startPruneTimer()'));
     assert.ok(!/deleteChatV2\(session\.chatId\)/.test(routesSrc), 'evict handler goes through deleteQwenChatOnce');
-    assert.ok(chatSrc.includes('if (chatId && options.chatCreatedHere) deleteChatV2(chatId)'));
+    assert.ok(/options\.chatCreatedHere\s*&& shouldDeleteChat\(\{[^}]*failed: true \}\)\) \{\s*deleteChatV2\(chatId\)/.test(chatSrc), 'abandoned chat is deleted only when the cleanup policy says so (#11)');
     assert.ok(!chatSrc.includes('!options.keepChat'));
     assert.ok(chatSrc.includes('isWeakStaleChatSignal(response)'));
     assert.ok(indexSrc.includes('drainSessionChats('));
@@ -770,7 +770,11 @@ check('explicit ids + a re-sent history edited before the last assistant is rebu
     const userOnly = [EDIT_HEAD[0], { role: 'user', content: 'how do we ship? (edited)' },
         { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'Use the target above.' }];
     assert.equal(editStore().plan({ messages: userOnly, clientKey: 'ck', ...idsOf }).kind, 'new');
-    const off = editStore().plan({ messages: both, clientKey: 'ck', ...idsOf, verifyAssistantText: false });
+    // The two switches are independent (#3): an edited USER message is still caught with the assistant-text check off.
+    const assistantOff = editStore().plan({ messages: both, clientKey: 'ck', ...idsOf, verifyAssistantText: false });
+    assert.equal(assistantOff.kind, 'new');
+    assert.equal(assistantOff.reason, 'explicit_history_diverged');
+    const off = editStore().plan({ messages: both, clientKey: 'ck', ...idsOf, verifyAssistantText: false, verifyExplicitHistory: false });
     assert.equal(off.kind, 'continue');
     assert.equal(off.reason, 'explicit_parent_id');
 });
@@ -925,6 +929,231 @@ check('verifyExplicitHistory:false turns off only the re-sent-history rule, not 
     assert.equal(u.reason, 'explicit_parent_id');
     const assistantEdit = [first[0], first[1], { role: 'assistant', content: 'CHANGED' }, { role: 'user', content: 'q2' }];
     assert.equal(store.plan({ messages: assistantEdit, clientKey: 'ck', ...idsOf }).reason, 'assistant_edited');
+});
+
+console.log('\nReview round 3 (live chat kept, explicit-id windows, delta-only, attachments):');
+
+// --- #1 a chat a fresher session still uses is never deleted by an older record's expiry
+check('#1 explicit-id turn on a proxy-created chat is linked to its session: no stale record, no delete', () => {
+    const evicted = [];
+    const store = new SessionStore({ idleTtlMs: 100, onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    const HEAD = [{ role: 'system', content: 'S' }, { role: 'user', content: 'q1' }];
+    const p1 = store.plan({ messages: HEAD, clientKey: 'ck', now: 1000 });
+    store.commit(p1, { chatId: 'chat-live', responseId: 'R1', assistantContent: 'A1', proxyCreated: true, now: 1000 });
+    const p2 = store.plan({ messages: [HEAD[0], { role: 'user', content: 'q2' }], clientKey: 'ck', explicitChatId: 'chat-live', explicitParentId: 'R1', now: 1089 });
+    assert.equal(p2.kind, 'continue');
+    assert.ok(p2.session, 'the plan must carry the session that already tracks this chat');
+    store.beginTurn(p2);
+    store.commit(p2, { chatId: 'chat-live', responseId: 'R2', assistantContent: 'A2', hadExplicitChatId: true, now: 1089 });
+    assert.equal(store.snapshot().sessions.length, 1, 'one record per chat');
+    store.prune(1130);   // 130ms after the first turn, 41ms after the last use
+    assert.deepEqual(evicted, []);
+    assert.equal(store.snapshot().sessions.length, 1);
+    store.prune(1300);   // now really idle
+    assert.equal(store.snapshot().sessions.length, 0);
+});
+check('#1 fallback plans (no session) are adopted on commit; an expiring sibling never evicts a chat still in use', () => {
+    const evicted = [];
+    const store = new SessionStore({ idleTtlMs: 100, onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    const HEAD = [{ role: 'system', content: 'S' }, { role: 'user', content: 'q1' }];
+    const p1 = store.plan({ messages: HEAD, clientKey: 'ck', now: 1000 });
+    store.commit(p1, { chatId: 'chat-live', responseId: 'R1', assistantContent: 'A1', proxyCreated: true, now: 1000 });
+    // parent id that is NOT the recorded head (a branch) -> trusted fallback without a session
+    const p2 = store.plan({ messages: [{ role: 'user', content: 'branch' }], clientKey: 'ck', explicitChatId: 'chat-live', explicitParentId: 'R0', now: 1089 });
+    assert.equal(p2.kind, 'continue');
+    assert.equal(p2.session, null);
+    store.commit(p2, { chatId: 'chat-live', responseId: 'R2', assistantContent: 'B', hadExplicitChatId: true, now: 1089 });
+    assert.equal(store.snapshot().sessions.length, 1, 'the old record for the same chat is replaced');
+    store.prune(1130);
+    assert.deepEqual(evicted, []);
+    // two records for one chat can still exist (concurrent turns): the older one expiring alone must not evict the chat
+    const s2 = new SessionStore({ idleTtlMs: 100, onEvict: (s, why) => evicted.push([s.chatId, why]) });
+    const mk = (sid, lastUsedAt) => ({ sid, chatId: 'chat-x', responseId: 'R', hashes: ['h'], fps: [''], ctx: 'c', convId: '', clientKey: '',
+        checkpoints: [], turns: 2, createdAt: lastUsedAt, lastUsedAt, inFlight: false, proxyCreated: true, hadExplicitChatId: false });
+    s2.pool.set('old', mk('old', 1000));
+    s2.pool.set('new', mk('new', 1089));
+    s2.prune(1130);
+    assert.deepEqual(evicted, [], 'chat-x is still used by the fresher record');
+    s2.prune(1300);
+    assert.deepEqual(evicted.map(e => e[0]), ['chat-x'], 'evicted once the last record goes');
+});
+
+// --- #2 / #3 a window of recent turns is checked message by message, hash and assistant text
+function windowStore() {
+    const store = new SessionStore();
+    const S = { role: 'system', content: 'S' };
+    const msgs = [S, { role: 'user', content: 'Q1' }];
+    const turns = [['A1', 'R1'], ['Deploy to PRODUCTION', 'R2'], ['A3', 'R3']];
+    const users = ['Q2', 'Q3', 'Q4'];
+    let ids = 0;
+    for (const [i, [text, rid]] of turns.entries()) {
+        const p = store.plan({ messages: msgs, clientKey: 'ck' });
+        store.beginTurn(p);
+        store.commit(p, { chatId: 'chat-win', responseId: rid, assistantContent: text });
+        msgs.push({ role: 'assistant', content: text }, { role: 'user', content: users[i] });
+        ids++;
+    }
+    return { store, S, msgs };   // recorded: [S, Q1, A1, Q2, PROD, Q3, A3] (+ Q4 not answered)
+}
+const WIN_IDS = { explicitChatId: 'chat-win', explicitParentId: 'R3', clientKey: 'ck' };
+check('#2 a window that repeats the recorded turns exactly keeps the session (only the new question is sent)', () => {
+    const { store, S } = windowStore();
+    const w = [S, { role: 'user', content: 'Q3' }, { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const p = store.plan({ messages: w, ...WIN_IDS });
+    assert.equal(p.kind, 'continue');
+    assert.equal(p.parentId, 'R3');
+    assert.ok(p.session, 'linked to the recorded session');
+    assert.equal(p.baseN, 3);
+    assert.equal(p.hashes.length, 8, 'recorded history + the new question');
+    const prompt = buildContinuationDeltaPrompt(w, p.baseN).messageContent;
+    assert.equal(prompt, 'Q4');
+});
+check('#2 an assistant message edited INSIDE the window is not trusted (PRODUCTION -> STAGING)', () => {
+    const { store, S } = windowStore();
+    const w = [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: 'Deploy to STAGING' }, { role: 'user', content: 'Q3' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const p = store.plan({ messages: w, ...WIN_IDS });
+    assert.equal(p.kind, 'new');
+    assert.equal(p.reason, 'assistant_edited');
+    assert.equal(p.parentId, null);
+    assert.equal(p.diag.assistantEditedAt, 2);
+    // the issue's shape: parent = head of the turn that carried PRODUCTION
+    const q = store.plan({ messages: [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: 'Deploy to STAGING' }, { role: 'user', content: 'new question' }],
+        explicitChatId: 'chat-win', explicitParentId: 'R3', clientKey: 'ck' });
+    assert.equal(q.kind, 'new');
+    // formatting-only differences are not an edit
+    const md = [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: '**Deploy** to `PRODUCTION`' }, { role: 'user', content: 'Q3' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    assert.equal(store.plan({ messages: md, ...WIN_IDS }).kind, 'continue');
+});
+check('#2 a user message changed later in the window is not trusted either', () => {
+    const { store, S } = windowStore();
+    const w = [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'Q3 (edited)' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const p = store.plan({ messages: w, ...WIN_IDS });
+    assert.equal(p.kind, 'new');
+    assert.equal(p.reason, 'explicit_history_diverged');
+});
+check('#2 the same text at an earlier position does not vouch for a window (position matters)', () => {
+    const { store, S } = windowStore();
+    // 'Q2' also exists once; the window below puts A3 right after Q2, which is not how the chat holds them
+    const w = [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const p = store.plan({ messages: w, ...WIN_IDS });
+    assert.equal(p.kind, 'new');
+});
+check('#3 the assistant-text and explicit-history checks are independent switches', () => {
+    const { store, S } = windowStore();
+    const asstEdit = [S, { role: 'user', content: 'Q2' }, { role: 'assistant', content: 'Deploy to STAGING' }, { role: 'user', content: 'Q3' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const userEdit = [S, { role: 'user', content: 'Q2 (edited)' }, { role: 'assistant', content: 'Deploy to PRODUCTION' }, { role: 'user', content: 'Q3' },
+        { role: 'assistant', content: 'A3' }, { role: 'user', content: 'Q4' }];
+    const run = (messages, flags) => store.plan({ messages, ...WIN_IDS, ...flags });
+    // SESSION_VERIFY_ASSISTANT_TEXT=false, SESSION_VERIFY_EXPLICIT_HISTORY=true
+    assert.equal(run(userEdit, { verifyAssistantText: false, verifyExplicitHistory: true }).kind, 'new');
+    assert.equal(run(asstEdit, { verifyAssistantText: false, verifyExplicitHistory: true }).kind, 'continue');
+    // SESSION_VERIFY_ASSISTANT_TEXT=true, SESSION_VERIFY_EXPLICIT_HISTORY=false
+    assert.equal(run(userEdit, { verifyAssistantText: true, verifyExplicitHistory: false }).kind, 'continue');
+    assert.equal(run(asstEdit, { verifyAssistantText: true, verifyExplicitHistory: false }).kind, 'new');
+    // both off: the ids are trusted
+    assert.equal(run(userEdit, { verifyAssistantText: false, verifyExplicitHistory: false }).kind, 'continue');
+    assert.equal(run(asstEdit, { verifyAssistantText: false, verifyExplicitHistory: false }).kind, 'continue');
+    // both on: both caught
+    assert.equal(run(userEdit, {}).kind, 'new');
+    assert.equal(run(asstEdit, {}).kind, 'new');
+});
+check('#3 plan() routes.js wiring: both flags reach plan() as separate options (source)', () => {
+    const src = fs.readFileSync(new URL('../../src/api/routes.js', import.meta.url), 'utf8');
+    assert.ok(/verifyAssistantText: SESSION_VERIFY_ASSISTANT_TEXT/.test(src));
+    assert.ok(/verifyExplicitHistory: SESSION_VERIFY_EXPLICIT_HISTORY/.test(src));
+    const body = fs.readFileSync(new URL('../../src/api/sessionStore.js', import.meta.url), 'utf8');
+    assert.equal(/if \(matched && verifyAssistantText\) \{/.test(body), false, 'verifyExplicitHistory must not live inside the verifyAssistantText branch');
+});
+
+// --- #4 chat id + only the new message: the known head is the parent
+check('#4 chat_id + only new user message continues from the recorded response id, not a parentless chat', () => {
+    const store = new SessionStore();
+    const S = { role: 'system', content: 'S' };
+    const p0 = store.plan({ messages: [S, { role: 'user', content: 'Q1' }], clientKey: 'ck', explicitChatId: 'chat-pre' });
+    assert.equal(p0.reason, 'precreated_empty_chat');   // a chat nobody has answered in yet
+    assert.equal(p0.parentId, null);
+    store.commit(p0, { chatId: 'chat-pre', responseId: 'R1', assistantContent: 'A1', hadExplicitChatId: true });
+    const p1 = store.plan({ messages: [S, { role: 'user', content: 'Q2' }], clientKey: 'ck', explicitChatId: 'chat-pre' });
+    assert.equal(p1.kind, 'continue');
+    assert.equal(p1.reason, 'explicit_chat_delta');
+    assert.equal(p1.chatId, 'chat-pre');
+    assert.equal(p1.parentId, 'R1');
+    assert.ok(p1.session);
+    assert.equal(buildContinuationDeltaPrompt([S, { role: 'user', content: 'Q2' }], p1.baseN).messageContent, 'Q2');
+    store.beginTurn(p1);
+    store.commit(p1, { chatId: 'chat-pre', responseId: 'R2', assistantContent: 'A2', hadExplicitChatId: true });
+    const snap = store.snapshot().sessions;
+    assert.equal(snap.length, 1);
+    assert.equal(snap[0].messagesCount, 5, 'recorded history: S Q1 A1 Q2 A2');
+    // the NEXT request may carry the whole history: it must line up with what the delta turn recorded
+    const full = [S, { role: 'user', content: 'Q1' }, { role: 'assistant', content: 'A1' }, { role: 'user', content: 'Q2' },
+        { role: 'assistant', content: 'A2' }, { role: 'user', content: 'Q3' }];
+    const p2 = store.plan({ messages: full, clientKey: 'ck', explicitChatId: 'chat-pre' });
+    assert.equal(p2.kind, 'continue');
+    assert.equal(p2.reason, 'explicit_chat_session_match');
+    assert.equal(p2.parentId, 'R2');
+    // ids + only the new message, with a session the store knows
+    const p3 = store.plan({ messages: [{ role: 'user', content: 'Q3' }], clientKey: 'ck', explicitChatId: 'chat-pre', explicitParentId: 'R2' });
+    assert.equal(p3.kind, 'continue');
+    assert.ok(p3.session, 'explicit chat + parent delta stays linked to the session');
+    assert.equal(p3.hashes.length, 6);
+});
+check('#4 what stays as before: unknown chat, a retried first turn, tool-only deltas', () => {
+    const store = new SessionStore();
+    const S = { role: 'system', content: 'S' };
+    const unknown = store.plan({ messages: [S, { role: 'user', content: 'Q1' }], clientKey: 'ck', explicitChatId: 'never-seen' });
+    assert.equal(unknown.reason, 'precreated_empty_chat');
+    const p0 = store.plan({ messages: [S, { role: 'user', content: 'Q1' }], clientKey: 'ck', explicitChatId: 'chat-k' });
+    store.commit(p0, { chatId: 'chat-k', responseId: 'R1', assistantContent: 'A1', hadExplicitChatId: true });
+    const retry = store.plan({ messages: [S, { role: 'user', content: 'Q1' }], clientKey: 'ck', explicitChatId: 'chat-k' });
+    assert.equal(retry.reason, 'precreated_empty_chat', 'resending the first turn is a rewind, not a delta');
+    const toolOnly = store.plan({ messages: [S, { role: 'tool', tool_call_id: 't1', content: 'x' }], clientKey: 'ck', explicitChatId: 'chat-k' });
+    assert.equal(toolOnly.reason, 'missing_response_id_for_chat');
+});
+
+// --- #5 attachment fingerprint = what the uploader reads
+await checkAsync('#5 every attachment shape the uploader accepts moves the message fingerprint when its source changes', async () => {
+    const { attachmentFromPart } = await import('../../src/api/attachmentParts.js');
+    const shapes = {
+        'image_url string': (u) => ({ type: 'image_url', image_url: u }),
+        'image_url.url': (u) => ({ type: 'image_url', image_url: { url: u } }),
+        'image.image': (u) => ({ type: 'image', image: u }),
+        'image.url': (u) => ({ type: 'image', url: u }),
+        'image.file': (u) => ({ type: 'image', file: u }),
+        'file.file.file_data': (u) => ({ type: 'file', file: { filename: 'a.pdf', file_data: u } }),
+        'file.file.data': (u) => ({ type: 'file', file: { filename: 'a.pdf', data: u } }),
+        'file.file.url': (u) => ({ type: 'file', file: { filename: 'a.pdf', url: u } }),
+        'file.file.file_url': (u) => ({ type: 'file', file: { filename: 'a.pdf', file_url: u } }),
+        'input_file flat url': (u) => ({ type: 'input_file', filename: 'a.pdf', url: u }),
+        'input_file flat file_url': (u) => ({ type: 'input_file', filename: 'a.pdf', file_url: u }),
+        'file string url': (u) => ({ type: 'file', file: u })
+    };
+    for (const [name, make] of Object.entries(shapes)) {
+        const a = make('https://cdn.example.com/a.png');
+        const b = make('https://cdn.example.com/b.png');
+        assert.ok(attachmentFromPart(a), `${name}: uploader reads it`);
+        const msg = (part) => ({ role: 'user', content: [{ type: 'text', text: 'look' }, part] });
+        assert.notEqual(canonMessage(msg(a)), canonMessage(msg(b)), `${name}: fingerprint ignores the attachment`);
+        assert.equal(canonMessage(msg(a)), canonMessage(msg(make('https://cdn.example.com/a.png'))), `${name}: unstable`);
+    }
+});
+check('#5 editing an attachment of an earlier turn stops the session from continuing (history_match no more)', () => {
+    const store = new SessionStore();
+    const img = (u) => ({ role: 'user', content: [{ type: 'text', text: 'what is this?' }, { type: 'image', url: u }] });
+    const doc = (u) => ({ role: 'user', content: [{ type: 'text', text: 'summarise' }, { type: 'file', file: { filename: 'r.pdf', file_url: u } }] });
+    for (const make of [img, doc]) {
+        const first = [make('https://cdn.example.com/old.bin')];
+        const p1 = store.plan({ messages: first, clientKey: 'ck' });
+        store.commit(p1, { chatId: `chat-${make.name}`, responseId: 'R1', assistantContent: 'it is a cat' });
+        const same = [...first, { role: 'assistant', content: 'it is a cat' }, { role: 'user', content: 'and now?' }];
+        assert.equal(store.plan({ messages: same, clientKey: 'ck' }).kind, 'continue', `${make.name}: unchanged`);
+        const edited = [make('https://cdn.example.com/new.bin'), { role: 'assistant', content: 'it is a cat' }, { role: 'user', content: 'and now?' }];
+        assert.equal(store.plan({ messages: edited, clientKey: 'ck' }).kind, 'new', `${make.name}: edited attachment`);
+    }
 });
 
 console.log(`\nchecks: ${checks}`);

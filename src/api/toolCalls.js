@@ -1698,8 +1698,21 @@ export function finalizeParsedToolCalls({
     const choice = hallucinated
         ? { calls: [], dropped: native.length > 0 ? [`${HALLUCINATED_TOOL_RESULT_PREFIX}: native calls suppressed`] : [] }
         : enforceToolChoice(mergeToolCalls(native, parsed.calls), toolChoice);
-    const merged = choice.calls;
-    const textDropped = [...parsed.dropped, ...choice.dropped];
+    // Required parameters apply to NATIVE calls too (parseToolCalls only vets the ones written as text): a native
+    // `write_file` without `content` must not reach the client, and - like for text calls - nothing after the first
+    // broken call may run (a later `sh deploy.sh` would execute a file that was never written). The drop is a real
+    // one, so shouldRetryToolCall() nudges the model.
+    const merged = [];
+    const missingDrops = [];
+    for (const call of choice.calls) {
+        const missing = missingRequiredParams([call], requiredToolParams);
+        if (missing.length > 0) {
+            for (const m of missing) missingDrops.push(`missing required parameter: ${m}`);
+            break;
+        }
+        merged.push(call);
+    }
+    const textDropped = [...parsed.dropped, ...choice.dropped, ...missingDrops];
     const dropped = [...preDropped, ...textDropped];
     const cleanText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
     return { merged, dropped, textDropped, cleanText };
